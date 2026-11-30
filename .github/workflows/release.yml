@@ -42,10 +42,22 @@ jobs:
 
       - name: Install ESP32 platform
         run: |
+          # GitHub release downloads (~1 GB here) fail now and then, e.g. "server returned 618" mid-install.
+          # Retry; arduino-cli keeps the archives it already downloaded and only fetches the rest.
+          retry() {
+            for attempt in 1 2 3; do
+              if "$@"; then return 0; fi
+              if [ "$attempt" -lt 3 ]; then
+                echo "::warning::'$*' failed (attempt $attempt of 3), retrying in $((attempt * 30)) s"
+                sleep $((attempt * 30))
+              fi
+            done
+            return 1
+          }
           arduino-cli config init
           arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
-          arduino-cli core update-index
-          arduino-cli core install esp32:esp32@3.3.11
+          retry arduino-cli core update-index
+          retry arduino-cli core install esp32:esp32@3.3.11
 
       - name: Install Arduino libraries
         run: |
@@ -153,10 +165,22 @@ jobs:
       - name: Install ESP32 flashing tool
         shell: pwsh
         run: |
+          # Same retry as the Linux job: GitHub release downloads fail now and then.
+          function Invoke-ArduinoCliWithRetry([string[]]$CliArgs) {
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              & arduino-cli @CliArgs
+              if ($LASTEXITCODE -eq 0) { return }
+              if ($attempt -lt 3) {
+                Write-Host "::warning::arduino-cli $CliArgs failed (attempt $attempt of 3), retrying in $(30 * $attempt) s"
+                Start-Sleep -Seconds (30 * $attempt)
+              }
+            }
+            throw "arduino-cli $CliArgs failed after 3 attempts"
+          }
           arduino-cli config init
           arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
-          arduino-cli core update-index
-          arduino-cli core install esp32:esp32@3.3.11
+          Invoke-ArduinoCliWithRetry 'core', 'update-index'
+          Invoke-ArduinoCliWithRetry 'core', 'install', 'esp32:esp32@3.3.11'
 
       - name: Build Windows production tool
         shell: pwsh
