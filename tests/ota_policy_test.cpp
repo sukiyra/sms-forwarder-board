@@ -22,6 +22,9 @@ int main() {
   assert(otapolicy::compareVersions("v1.7.0", "sukiyra-1.6.6") == 1);
   assert(otapolicy::compareVersions("v1.6.6", "sukiyra-1.7.0") == -1);
   assert(!otapolicy::parseVersion("v1.7.0-rc1", parts));
+  // Release 1.7.1 must be offered to boards on 1.7.0.
+  assert(otapolicy::compareVersions("v1.7.1", "sukiyra-1.7.0") == 1);
+  assert(otapolicy::compareVersions("v1.7.0", "sukiyra-1.7.1") == -1);
 
   std::string digest = "sha256:" + std::string(64, 'a');
   assert(otapolicy::validSha256Digest(digest.c_str()));
