@@ -9,6 +9,7 @@
 #include <mbedtls/md.h>
 #include <base64.h>
 #include <sys/time.h>
+#include <esp_timer.h>
 
 namespace {
 // HTTPClient handles chunked transfer decoding through writeToStream. Stop at a
@@ -35,16 +36,57 @@ String pushResponse(HTTPClient& http) {
   if (http.writeToStream(&response) < 0) return "";
   return response.value;
 }
+
+// 最近一次真实推送（HTTP 通道或邮件，含 /api/push/test）的结果，供 /api/status 的 push 对象使用。
+// 推送与 WebServer 请求都在 Arduino loop 任务中执行，因此无需加锁。
+struct PushOutcome {
+  bool attempted = false;
+  bool lastOk = false;
+  int lastHttpCode = 0;         // >0 HTTP 状态码；<0 HTTPClient 错误（-1 连接失败、-11 读超时等）；0 无 HTTP 响应（邮件或本地校验失败）
+  int lastChannel = -1;         // HTTP 通道下标（从 0 开始）；邮件为 -1
+  const char* lastTarget = "";  // "channel" 或 "email"
+  int64_t lastAtUs = 0;         // esp_timer_get_time()，不会像 millis() 那样 49.7 天回绕
+  uint32_t failCount = 0;       // 本次启动以来的失败次数
+};
+PushOutcome pushOutcome;
+int pushAttemptHttpCode = 0;    // sendToChannelAttempt() 最后一次请求的返回码
+
+void recordPushOutcome(bool ok, int httpCode, const char* target, int channel) {
+  pushOutcome.attempted = true;
+  pushOutcome.lastOk = ok;
+  pushOutcome.lastHttpCode = httpCode;
+  pushOutcome.lastTarget = target;
+  pushOutcome.lastChannel = channel;
+  pushOutcome.lastAtUs = esp_timer_get_time();
+  if (!ok) pushOutcome.failCount++;
+}
 }  // namespace
 
-// 发送邮件通知函数
-bool sendEmailNotification(const char* subject, const char* body) {
-  if (config.smtpServer.length() == 0 || config.smtpUser.length() == 0 ||
-      config.smtpPass.length() == 0 || config.smtpSendTo.length() == 0) {
-    logCaptureLn(String("邮件配置不完整，跳过发送"));
-    return false;
-  }
+// 首次真实推送之前返回空串（/api/status 输出与旧版逐字节相同）；之后返回以 ',' 开头的
+// JSON 片段，由 handleApiStatus() 追加在 "push":{"enabled":N 之后。
+String pushHealthJsonFields() {
+  if (!pushOutcome.attempted) return String();
+  const unsigned long agoSec = static_cast<unsigned long>(
+      (esp_timer_get_time() - pushOutcome.lastAtUs) / 1000000LL);
+  String out;
+  out.reserve(136);
+  out += ",\"lastOk\":";
+  out += pushOutcome.lastOk ? "true" : "false";
+  out += ",\"lastAgoSec\":";
+  out += String(agoSec);
+  out += ",\"failCount\":";
+  out += String(static_cast<unsigned long>(pushOutcome.failCount));
+  out += ",\"lastHttpCode\":";
+  out += String(pushOutcome.lastHttpCode);
+  out += ",\"lastTarget\":\"";
+  out += pushOutcome.lastTarget;
+  out += "\",\"lastChannel\":";
+  out += String(pushOutcome.lastChannel);
+  return out;
+}
 
+// 实际 SMTP 发送；由 sendEmailNotification() 确认配置完整后调用并记录结果
+static bool sendEmailAttempt(const char* subject, const char* body) {
   auto statusCallback = [](SMTPStatus status) {
     logCaptureLn(String(status.text));
   };
@@ -70,6 +112,18 @@ bool sendEmailNotification(const char* subject, const char* body) {
     logCaptureLn(String("邮件服务器连接失败"));
     return false;
   }
+}
+
+// 发送邮件通知函数
+bool sendEmailNotification(const char* subject, const char* body) {
+  if (config.smtpServer.length() == 0 || config.smtpUser.length() == 0 ||
+      config.smtpPass.length() == 0 || config.smtpSendTo.length() == 0) {
+    logCaptureLn(String("邮件配置不完整，跳过发送"));
+    return false;  // 未配置邮件不算一次推送，不影响 push.lastOk
+  }
+  const bool sent = sendEmailAttempt(subject, body);
+  recordPushOutcome(sent, 0, "email", -1);
+  return sent;
 }
 
 // URL编码辅助函数
@@ -130,14 +184,15 @@ pushprotocol::NotificationContext notificationContext(bool complete, bool test) 
   snprintf(id, sizeof(id), "%012llX", static_cast<unsigned long long>(ESP.getEfuseMac()));
   context.deviceId = id;
   context.model = detectedModemModel.c_str();
+  context.textTemplate = config.notifyTemplate.c_str();
   context.complete = complete;
   context.test = test;
   return context;
 }
 
-// 发送单个推送通道
-bool sendToChannel(const PushChannel& channel, const char* sender, const char* message,
-                   const char* timestamp, const pushprotocol::NotificationContext& context) {
+// 发送单个推送通道（实际请求；新增推送类型的 case 加在这里，结果由下方 sendToChannel() 记录）
+static bool sendToChannelAttempt(const PushChannel& channel, const char* sender, const char* message,
+                                 const char* timestamp, const pushprotocol::NotificationContext& context) {
   if (!channel.enabled) return false;
 
   // 对于某些推送方式，URL可以为空（使用默认URL）
@@ -347,6 +402,7 @@ bool sendToChannel(const PushChannel& channel, const char* sender, const char* m
         }
         wecom.addHeader("Content-Type", "application/json; charset=utf-8");
         int code = wecom.POST(String(payloads[i].c_str()));
+        pushAttemptHttpCode = code;
         String response;
         if (code > 0) response = pushResponse(wecom);
         wecom.end();
@@ -413,7 +469,25 @@ bool sendToChannel(const PushChannel& channel, const char* sender, const char* m
   const auto result = pushprotocol::evaluateResponse(httpCode, response.c_str(), false);
   logCaptureF("[%s] %s\n", channelName.c_str(), result.detail.c_str());
   http.end();
+  pushAttemptHttpCode = httpCode;
   return result.ok;
+}
+
+// 发送单个推送通道并记录结果（短信转发与 /api/push/test 共用），供 /api/status 的 push 字段使用
+bool sendToChannel(const PushChannel& channel, const char* sender, const char* message,
+                   const char* timestamp, const pushprotocol::NotificationContext& context) {
+  if (!channel.enabled) return false;  // 未启用的通道不算一次推送
+  pushAttemptHttpCode = 0;
+  const bool ok = sendToChannelAttempt(channel, sender, message, timestamp, context);
+  int index = -1;
+  for (int i = 0; i < MAX_PUSH_CHANNELS; ++i) {
+    if (&config.pushChannels[i] == &channel) {
+      index = i;
+      break;
+    }
+  }
+  recordPushOutcome(ok, pushAttemptHttpCode, "channel", index);
+  return ok;
 }
 
 // 发送短信到所有启用的推送通道

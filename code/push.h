@@ -10,6 +10,9 @@ void sendSMSToServer(const char* sender, const char* message, const char* timest
                      const pushprotocol::NotificationContext& context);
 bool sendToChannel(const PushChannel& channel, const char* sender, const char* message,
                     const char* timestamp, const pushprotocol::NotificationContext& context);
+// /api/status push 对象的追加字段：首次真实推送前返回 ""，之后返回以 ',' 开头的
+// lastOk / lastAgoSec / failCount / lastHttpCode / lastTarget / lastChannel 片段
+String pushHealthJsonFields();
 String urlEncode(const String& str);
 String jsonEscape(const String& str);
 String notificationDisplayTime(const char* timestamp);

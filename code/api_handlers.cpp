@@ -85,9 +85,13 @@ bool validSmsPhone(const String& phone) {
   return true;
 }
 
-
-bool validLength(const String &value, size_t maxLength) {
-  return value.length() <= maxLength;
+// Byte-limited prefix that never splits a UTF-8 sequence (String::substring
+// counts bytes, so a plain cut can leave invalid UTF-8 in NVS and notifications).
+String utf8Prefix(const String &value, size_t maxBytes) {
+  if (value.length() <= maxBytes) return value;
+  size_t end = maxBytes;
+  while (end > 0 && (static_cast<uint8_t>(value[end]) & 0xC0) == 0x80) --end;
+  return value.substring(0, end);
 }
 
 void handleApiStatus() {
@@ -147,7 +151,9 @@ void handleApiStatus() {
          ",\"heap\":" + String(heapFree) + ",\"epoch\":" + String(static_cast<unsigned long>(time(nullptr))) +
          ",\"wifi\":{\"connected\":" + String(WiFi.isConnected() ? "true" : "false") +
          ",\"ssid\":\"" + jsonEscape(WiFi.SSID()) + "\",\"rssi\":" + String(WiFi.RSSI()) +
-         ",\"ip\":\"" + WiFi.localIP().toString() + "\"},\"health\":{\"state\":\"" +
+         ",\"ip\":\"" + WiFi.localIP().toString() + "\",\"apMode\":" +
+         String(wifiProvisioningMode() ? "true" : "false") + ",\"retry\":" + wifiApRetryJson() +
+         "},\"health\":{\"state\":\"" +
          String(healthpolicy::levelName(healthLevel)) + "\",\"heapTotal\":" + String(heapTotal) +
          ",\"heapFree\":" + String(heapFree) + ",\"heapMin\":" + String(heapMin) +
          ",\"heapLargest\":" + String(heapLargest) + ",\"heapUsedPercent\":" +
@@ -198,7 +204,7 @@ void handleApiStatus() {
          String(smsCarrierSupportName(smsCarrierSupport)) + "\",\"message\":\"" +
          jsonEscape(smsCarrierMessage) + "\",\"stored\":" + String(smsStoreCount()) +
          ",\"unread\":" + String(smsStoreUnread()) + ",\"capacity\":50},\"push\":{\"enabled\":" +
-         String(enabledPush) + "},\"job\":" + esimJobJson() +
+         String(enabledPush) + pushHealthJsonFields() + "},\"job\":" + esimJobJson() +
          ",\"outboundSms\":" + outboundSmsJson() + "}";
   sendJsonResponse(200, json);
 }
@@ -425,11 +431,14 @@ void handleApiOperatorAuto() {
 void handleApiWifiPost() {
   if (!authRequireCsrf()) return;
   if (server.hasArg("clearAll")) {
-    for (int i = 0; i < WIFI_NETS_MAX; ++i) {
-      config.wifiNets[i].ssid = "";
-      config.wifiNets[i].pass = "";
+    // 连同 IP 记忆(ip/gw/mask/dns)一起清空;saveConfig 会删除空槽位的全部键
+    for (int i = 0; i < WIFI_NETS_MAX; ++i) config.wifiNets[i] = WifiNet();
+    // Only key removals: this fails only when NVS cannot be opened, and then nothing changed.
+    if (!saveWifiConfig()) {
+      loadConfig();  // keep RAM equal to what survives a reboot
+      sendJsonResponse(500, "{\"ok\":false,\"error\":\"storage_error\",\"message\":\"设备存储无法打开，WiFi 未清空\"}");
+      return;
     }
-    saveConfig();
     sendJsonResponse(200, "{\"ok\":true,\"message\":\"已清空全部WiFi，重启后设备开启配置热点 sms-forwarder\"}");
     delay(800);
     ESP.restart();
@@ -445,15 +454,20 @@ void handleApiWifiPost() {
       sendJsonResponse(400, "{\"ok\":false,\"message\":\"WiFi 名称或密码长度无效\"}");
       return;
     }
-    if (pass.length() == 0 && ssid.length() > 0) {
+    if (ssid.length() > 0) {
+      anySsid = true;
       for (int k = 0; k < WIFI_NETS_MAX; ++k) {
-        if (config.wifiNets[k].ssid == ssid) {
-          pass = config.wifiNets[k].pass;  // 同名网络未填密码时保留旧密码
-          break;
-        }
+        if (config.wifiNets[k].ssid != ssid) continue;
+        if (pass.length() == 0) pass = config.wifiNets[k].pass;  // 同名网络未填密码时保留旧密码
+        // 同名网络沿用 IP 记忆(按名称匹配,调整顺序或增删其他网络都不影响);
+        // 只改密码也保留,网关/掩码对不上时 wifiApplyStableIp 会自动重学
+        updated[i].ip = config.wifiNets[k].ip;
+        updated[i].gw = config.wifiNets[k].gw;
+        updated[i].mask = config.wifiNets[k].mask;
+        updated[i].dns = config.wifiNets[k].dns;
+        break;
       }
     }
-    if (ssid.length() > 0) anySsid = true;
     updated[i].ssid = ssid;
     updated[i].pass = pass;
   }
@@ -462,7 +476,13 @@ void handleApiWifiPost() {
     return;
   }
   for (int i = 0; i < WIFI_NETS_MAX; ++i) config.wifiNets[i] = updated[i];
-  saveConfig();
+  if (!saveWifiConfig()) {
+    // Not atomic: slots written before the failure stay stored. Reload so RAM (and the
+    // next /api/config) shows what a reboot would use.
+    loadConfig();
+    sendJsonResponse(500, "{\"ok\":false,\"error\":\"storage_full\",\"message\":\"设备存储空间不足，WiFi 列表可能只保存了一部分，设备不会重启；请核对 WiFi 列表\"}");
+    return;
+  }
   sendJsonResponse(200, "{\"ok\":true,\"message\":\"WiFi 已保存，设备即将重启并按主备顺序连接\"}");
   delay(800);
   ESP.restart();
@@ -515,17 +535,46 @@ void handleApiReboot() {
   ESP.restart();
 }
 
+// Same form as a received SMS (sms_process.cpp currentSmsArrivalTimestamp): UTC
+// ISO-8601, or empty ("时间未知") while the clock is not synchronised.
+String sampleTimestamp() {
+  time_t now = time(nullptr);
+  if (now < 1577836800) return String();
+  struct tm utc = {};
+  gmtime_r(&now, &utc);
+  char formatted[21] = {};
+  if (strftime(formatted, sizeof(formatted), "%Y-%m-%dT%H:%M:%SZ", &utc) != 20) return String();
+  return String(formatted);
+}
+
 void handleApiPushPreview() {
   if (!authRequire()) return;
   const auto context = notificationContext();
-  const String timestamp = String(static_cast<unsigned long>(time(nullptr)));
+  const String timestamp = sampleTimestamp();
   const char* sender = "+8613800138000";
   const char* message = "这是一条通知样例。实际通知会显示收到的短信原文。";
   const auto title = pushprotocol::notificationTitle(sender, context);
   const auto body = pushprotocol::notificationText(sender, message, timestamp.c_str(), context);
-  sendJsonResponse(200, "{\"ok\":true,\"sample\":true,\"title\":\"" +
-      jsonEscape(String(title.c_str())) + "\",\"text\":\"" +
-      jsonEscape(String(body.c_str())) + "\"}");
+  const auto builtin = pushprotocol::notificationDefaultText(sender, message, timestamp.c_str(), context);
+  auto field = [](const char* name, const std::string& value) {
+    return String("\"") + name + "\":\"" + jsonEscape(String(value.c_str())) + "\"";
+  };
+  // template + vars let the editor render unsaved edits locally with the same values.
+  String json = "{\"ok\":true,\"sample\":true,\"custom\":" +
+      String(config.notifyTemplate.length() ? "true" : "false") + "," +
+      field("template", config.notifyTemplate.c_str()) + "," +
+      field("title", title) + "," + field("text", body) + "," +
+      field("defaultText", builtin) + ",\"maxTemplateBytes\":" +
+      String(static_cast<unsigned>(pushprotocol::kMaxTextTemplateBytes)) + ",\"maxRenderedBytes\":" +
+      String(static_cast<unsigned>(pushprotocol::kMaxRenderedTextBytes)) + ",\"vars\":{";
+  bool first = true;
+  for (const auto& var : pushprotocol::templateFields(sender, message, timestamp.c_str(), context, builtin)) {
+    if (!first) json += ",";
+    first = false;
+    json += field(var.first, var.second);
+  }
+  json += "}}";
+  sendJsonResponse(200, json);
 }
 
 void handleApiPushTest() {
@@ -535,7 +584,7 @@ void handleApiPushTest() {
     return;
   }
   String ch = server.arg("channel");
-  String timestamp = String(time(nullptr));
+  const String timestamp = sampleTimestamp();  // Same {timestamp} form as real SMS.
   const auto context = notificationContext(true, true);
   const char* testMessage = "这是一条通知测试，用于核对接收号码、SIM 与设备信息。";
   if (ch == "email") {
@@ -698,8 +747,10 @@ void handleApiConfigGet() {
             "\",\"passSet\":" + String(config.wifiNets[i].pass.length() ? "true" : "false") + "}";
   }
   json += "],\"apMode\":" + String(wifiProvisioningMode() ? "true" : "false") +
+          ",\"retry\":" + wifiApRetryJson() +
           "},\"brand\":{\"title\":\"" + jsonEscape(config.brandTitle) +
-          "\",\"sub\":\"" + jsonEscape(config.brandSub) + "\"},\"tasks\":[";
+          "\",\"sub\":\"" + jsonEscape(config.brandSub) + "\"},\"notifyTemplate\":\"" +
+          jsonEscape(config.notifyTemplate) + "\",\"tasks\":[";
   for (int i = 0; i < MAX_CUSTOM_TASKS; ++i) {
     if (i) json += ',';
     json += "{\"type\":" + String(config.tasks[i].type) +
@@ -710,6 +761,7 @@ void handleApiConfigGet() {
             ",\"minute\":" + String(config.tasks[i].minute) +
             ",\"weekday\":" + String(config.tasks[i].weekday) +
             ",\"dayOfMonth\":" + String(config.tasks[i].dayOfMonth) +
+            ",\"lastRun\":" + String(config.tasks[i].type != TASK_NONE ? configTaskLastRun(i) : 0UL) +
             ",\"param\":\"" + jsonEscape(config.tasks[i].param) + "\",\"httpMethod\":" +
             String(config.tasks[i].httpMethod) + ",\"headers\":\"" + jsonEscape(config.tasks[i].headers) +
             "\",\"body\":\"" + jsonEscape(config.tasks[i].body) + "\"}";
@@ -726,22 +778,97 @@ void handleApiConfigPost() {
   String webPass = server.arg("webPass");
   String adminPhone = server.arg("adminPhone");
   String blacklist = server.arg("numberBlackList");
-  if (!validLength(webUser, 64) || !validLength(webPass, 128) || !validLength(adminPhone, 32) ||
-      !validLength(blacklist, 512)) {
-    sendJsonResponse(400, "{\"ok\":false,\"error\":\"input_too_long\"}");
+  // Values that are used as data (URLs, keys, headers, request bodies, addresses) are
+  // rejected when too long: a silent cut would store a broken URL or JSON body. Display
+  // names below are still shortened instead. Limits are UTF-8 bytes.
+  String tooLongField, tooLongMessage;
+  auto limit = [&](const String &field, const String &value, size_t maxBytes, const String &label) {
+    if (tooLongField.length() || value.length() <= maxBytes) return;
+    tooLongField = field;
+    tooLongMessage = label + "超过 " + String(static_cast<unsigned>(maxBytes)) + " 字节，请缩短后重试";
+  };
+  auto limitArg = [&](const String &field, size_t maxBytes, const String &label) {
+    if (server.hasArg(field)) limit(field, server.arg(field), maxBytes, label);
+  };
+  limit("webUser", webUser, 64, "管理账号");
+  limit("webPass", webPass, 128, "管理密码");
+  limit("adminPhone", adminPhone, 32, "管理员号码");
+  limit("numberBlackList", blacklist, 512, "号码黑名单");
+  if (server.hasArg("apiToken")) {
+    String t = server.arg("apiToken");
+    t.trim();
+    limit("apiToken", t, 64, "API 令牌");
+  }
+  limitArg("smtpServer", 128, "SMTP 服务器");
+  limitArg("smtpUser", 128, "邮箱账号");
+  limitArg("smtpPass", 192, "邮箱密码");
+  limitArg("smtpSendTo", 128, "接收地址");
+  const bool hasNotifyTemplate = server.hasArg("notifyTemplate");
+  String notifyTemplate;
+  if (hasNotifyTemplate) {
+    notifyTemplate = server.arg("notifyTemplate");
+    notifyTemplate.replace("\r", "");
+    // blank = built-in format; same whitespace rule as the rendered-text check
+    if (!pushprotocol::hasVisibleText(notifyTemplate.c_str())) notifyTemplate = "";
+    // Reject instead of truncating: a cut could split a UTF-8 character or a placeholder.
+    if (notifyTemplate.length() > pushprotocol::kMaxTextTemplateBytes) {
+      sendJsonResponse(400, "{\"ok\":false,\"error\":\"template_too_long\",\"message\":\"通知格式最多 1024 字节（约 340 个汉字）\"}");
+      return;
+    }
+  }
+  int taskCount = -1;
+  if (server.hasArg("taskCount")) {
+    taskCount = constrain(server.arg("taskCount").toInt(), 0, MAX_CUSTOM_TASKS);
+  }
+  for (int i = 0; i < MAX_CUSTOM_TASKS && (taskCount < 0 || i < taskCount); ++i) {
+    const String p = "task" + String(i);
+    if (server.hasArg(p + "type") && constrain(server.arg(p + "type").toInt(), 0, 3) != TASK_NONE &&
+        !server.hasArg(p + "intervalSeconds")) {
+      sendJsonResponse(400, "{\"ok\":false,\"message\":\"缺少任务间隔\"}");
+      return;
+    }
+    const String n = "任务 " + String(i + 1) + " 的";
+    limitArg(p + "param", 256, n + "参数");
+    limitArg(p + "hdrs", 384, n + "请求头");
+    limitArg(p + "tbody", 512, n + "请求体");
+  }
+  // pushCount 存在时,超出部分视为已删除的通道并清空
+  int pushCount = -1;
+  if (server.hasArg("pushCount")) {
+    pushCount = constrain(server.arg("pushCount").toInt(), 0, MAX_PUSH_CHANNELS);
+  }
+  for (int i = 0; i < MAX_PUSH_CHANNELS && (pushCount < 0 || i < pushCount); ++i) {
+    const String p = "push" + String(i), n = "推送通道 " + String(i + 1) + " 的";
+    limitArg(p + "url", 512, n + "地址");
+    limitArg(p + "k1", 256, n + "参数 1");
+    limitArg(p + "k2", 256, n + "参数 2");
+    limitArg(p + "body", 768, n + "自定义请求体");
+  }
+  if (tooLongField.length()) {
+    sendJsonResponse(400, "{\"ok\":false,\"error\":\"input_too_long\",\"field\":\"" + jsonEscape(tooLongField) +
+                              "\",\"message\":\"" + jsonEscape(tooLongMessage) + "\"}");
     return;
   }
 
+  // Credentials before this request; after a failed save, NVS decides what changed.
+  const String oldUser = config.webUser, oldPass = config.webPass;
   bool credentialsChanged = false;
-  if (webUser.length() && webUser != config.webUser) {
+  // 先校验再写入：校验失败时不能在 RAM 里留下改了一半的账号名（旧会话不会失效，之后任何一次保存都会把它写进 NVS）。
+  bool userChanged = webUser.length() && webUser != config.webUser;
+  bool passChanged = webPass.length() && webPass != config.webPass;
+  if (passChanged && webPass.length() < 8) {
+    sendJsonResponse(400, "{\"ok\":false,\"error\":\"password_too_short\",\"message\":\"管理密码至少 8 位\"}");
+    return;
+  }
+  if (webPass.length() && webPass == DEFAULT_WEB_PASS) {
+    sendJsonResponse(400, "{\"ok\":false,\"error\":\"password_is_default\",\"message\":\"新密码不能是出厂默认密码\"}");
+    return;
+  }
+  if (userChanged) {
     config.webUser = webUser;
     credentialsChanged = true;
   }
-  if (webPass.length() && webPass != config.webPass) {
-    if (webPass.length() < 8) {
-      sendJsonResponse(400, "{\"ok\":false,\"error\":\"password_too_short\"}");
-      return;
-    }
+  if (passChanged) {
     config.webPass = webPass;
     credentialsChanged = true;
   }
@@ -753,42 +880,36 @@ void handleApiConfigPost() {
   if (server.hasArg("apiToken")) {
     String t = server.arg("apiToken");
     t.trim();
-    if (t.length() > 64) t = t.substring(0, 64);
-    config.apiToken = t;
+    config.apiToken = t;  // length checked above
   }
   if (server.hasArg("brandTitle")) {
     String t = server.arg("brandTitle");
     t.trim();
-    if (t.length() > 24) t = t.substring(0, 24);
-    config.brandTitle = t;
+    // Empty would be stored as "no key", which loads back as the default; use it now.
+    config.brandTitle = t.length() ? utf8Prefix(t, 24) : String("SMS FWD");
   }
   if (server.hasArg("brandSub")) {
     String s = server.arg("brandSub");
     s.trim();
-    if (s.length() > 40) s = s.substring(0, 40);
-    config.brandSub = s;
+    config.brandSub = utf8Prefix(s, 40);
   }
+  if (hasNotifyTemplate) config.notifyTemplate = notifyTemplate;
 
-  int taskCount = -1;
-  if (server.hasArg("taskCount")) {
-    taskCount = constrain(server.arg("taskCount").toInt(), 0, MAX_CUSTOM_TASKS);
-  }
   for (int i = 0; i < MAX_CUSTOM_TASKS; ++i) {
     String p = "task" + String(i);
     if (taskCount >= 0 && i >= taskCount) {
       config.tasks[i] = CustomTask();
       continue;
     }
-    if (server.hasArg(p + "type")) {
-      uint8_t ty = (uint8_t)constrain(server.arg(p + "type").toInt(), 0, 3);
-      config.tasks[i].type = ty;
-      if (ty != TASK_NONE && !server.hasArg(p + "intervalSeconds")) {
-        sendJsonResponse(400, "{\"ok\":false,\"message\":\"缺少任务间隔\"}");
-        return;
-      }
+    // Missing intervals were rejected above, before any field changed.
+    if (server.hasArg(p + "type")) config.tasks[i].type = (uint8_t)constrain(server.arg(p + "type").toInt(), 0, 3);
+    // param/hdrs/tbody lengths were checked above; only the display name is shortened.
+    if (server.hasArg(p + "param")) config.tasks[i].param = server.arg(p + "param");
+    // An empty name loads back as the default after a reboot; use the default now.
+    if (server.hasArg(p + "name")) {
+      config.tasks[i].name = utf8Prefix(server.arg(p + "name"), 24);
+      if (!config.tasks[i].name.length()) config.tasks[i].name = "任务" + String(i + 1);
     }
-    if (server.hasArg(p + "param")) config.tasks[i].param = server.arg(p + "param").substring(0, 256);
-    if (server.hasArg(p + "name")) config.tasks[i].name = server.arg(p + "name").substring(0, 24);
     if (server.hasArg(p + "mode")) config.tasks[i].mode = (uint8_t)constrain(server.arg(p + "mode").toInt(), 0, 3);
     if (server.hasArg(p + "intervalSeconds")) config.tasks[i].intervalSeconds = (uint32_t)constrain(strtoul(server.arg(p + "intervalSeconds").c_str(), nullptr, 10), 0UL, 31536000UL);
     if (server.hasArg(p + "hour")) config.tasks[i].hour = (uint8_t)constrain(server.arg(p + "hour").toInt(), 0, 23);
@@ -796,21 +917,16 @@ void handleApiConfigPost() {
     if (server.hasArg(p + "weekday")) config.tasks[i].weekday = (uint8_t)constrain(server.arg(p + "weekday").toInt(), 0, 6);
     if (server.hasArg(p + "mday")) config.tasks[i].dayOfMonth = (uint8_t)constrain(server.arg(p + "mday").toInt(), 1, 28);
     if (server.hasArg(p + "hm")) config.tasks[i].httpMethod = (uint8_t)constrain(server.arg(p + "hm").toInt(), 0, 1);
-    if (server.hasArg(p + "hdrs")) config.tasks[i].headers = server.arg(p + "hdrs").substring(0, 384);
-    if (server.hasArg(p + "tbody")) config.tasks[i].body = server.arg(p + "tbody").substring(0, 512);
+    if (server.hasArg(p + "hdrs")) config.tasks[i].headers = server.arg(p + "hdrs");
+    if (server.hasArg(p + "tbody")) config.tasks[i].body = server.arg(p + "tbody");
   }
 
-  if (server.hasArg("smtpServer")) config.smtpServer = server.arg("smtpServer").substring(0, 128);
+  if (server.hasArg("smtpServer")) config.smtpServer = server.arg("smtpServer");
   if (server.hasArg("smtpPort")) config.smtpPort = constrain(server.arg("smtpPort").toInt(), 1, 65535);
-  if (server.hasArg("smtpUser")) config.smtpUser = server.arg("smtpUser").substring(0, 128);
-  if (server.hasArg("smtpPass") && server.arg("smtpPass").length()) config.smtpPass = server.arg("smtpPass").substring(0, 192);
-  if (server.hasArg("smtpSendTo")) config.smtpSendTo = server.arg("smtpSendTo").substring(0, 128);
+  if (server.hasArg("smtpUser")) config.smtpUser = server.arg("smtpUser");
+  if (server.hasArg("smtpPass") && server.arg("smtpPass").length()) config.smtpPass = server.arg("smtpPass");
+  if (server.hasArg("smtpSendTo")) config.smtpSendTo = server.arg("smtpSendTo");
 
-  // pushCount 存在时,超出部分视为已删除的通道并清空
-  int pushCount = -1;
-  if (server.hasArg("pushCount")) {
-    pushCount = constrain(server.arg("pushCount").toInt(), 0, MAX_PUSH_CHANNELS);
-  }
   for (int i = 0; i < MAX_PUSH_CHANNELS; ++i) {
     String p = "push" + String(i);
     if (pushCount >= 0 && i >= pushCount) {
@@ -830,16 +946,42 @@ void handleApiConfigPost() {
     }
     config.pushChannels[i].enabled = server.hasArg(p + "en");
     if (server.hasArg(p + "type")) config.pushChannels[i].type = static_cast<PushType>(constrain(server.arg(p + "type").toInt(), 0, 11));
-    if (server.hasArg(p + "name")) config.pushChannels[i].name = server.arg(p + "name").substring(0, 48);
-    if (server.hasArg(p + "url") && server.arg(p + "url").length()) config.pushChannels[i].url = server.arg(p + "url").substring(0, 512);
-    if (server.hasArg(p + "k1") && server.arg(p + "k1").length()) config.pushChannels[i].key1 = server.arg(p + "k1").substring(0, 256);
-    if (server.hasArg(p + "k2") && server.arg(p + "k2").length()) config.pushChannels[i].key2 = server.arg(p + "k2").substring(0, 256);
-    if (server.hasArg(p + "body")) config.pushChannels[i].customBody = server.arg(p + "body").substring(0, 768);
+    if (server.hasArg(p + "name")) {
+      config.pushChannels[i].name = utf8Prefix(server.arg(p + "name"), 48);
+      if (!config.pushChannels[i].name.length()) config.pushChannels[i].name = "通道" + String(i + 1);
+    }
+    // url/k1/k2/body lengths were checked above.
+    if (server.hasArg(p + "url") && server.arg(p + "url").length()) config.pushChannels[i].url = server.arg(p + "url");
+    if (server.hasArg(p + "k1") && server.arg(p + "k1").length()) config.pushChannels[i].key1 = server.arg(p + "k1");
+    if (server.hasArg(p + "k2") && server.arg(p + "k2").length()) config.pushChannels[i].key2 = server.arg(p + "k2");
+    if (server.hasArg(p + "body")) config.pushChannels[i].customBody = server.arg(p + "body");
   }
 
-  saveConfig();
+  const bool saved = saveConfig();
+  if (!saved) {
+    // Keys written before NVS ran out are stored, the rest keep their old values.
+    // Reload everything so RAM matches what survives a reboot, and judge the
+    // credential change by what was actually stored.
+    loadConfig();
+  }
   configValid = isConfigValid();
-  sendJsonResponse(200, "{\"ok\":true,\"reauth\":" + String(credentialsChanged ? "true" : "false") + "}");
+  const bool userStored = config.webUser != oldUser, passStored = config.webPass != oldPass;
+  credentialsChanged = userStored || passStored;
+  const String reauth = credentialsChanged ? "true" : "false";
+  if (!saved) {
+    // Say exactly which login values now apply: either one may have been stored alone.
+    String login;
+    if (userChanged || passChanged) {
+      if ((userStored || !userChanged) && (passStored || !passChanged)) login = "登录信息已更新，请用新的账号密码登录；";
+      else if (userStored) login = "账号已更新但新密码未保存，请用新账号和原密码登录；";
+      else if (passStored) login = "密码已更新但新账号未保存，请用原账号和新密码登录；";
+      else login = "账号密码的修改未生效；";
+    }
+    sendJsonResponse(500, "{\"ok\":false,\"error\":\"storage_full\",\"message\":\"设备存储空间不足，部分设置未能保存；" + login +
+                              "请缩短通知格式或自定义请求体后重试\",\"reauth\":" + reauth + "}");
+  } else {
+    sendJsonResponse(200, "{\"ok\":true,\"reauth\":" + reauth + "}");
+  }
   if (credentialsChanged) authInvalidateAll();
 }
 

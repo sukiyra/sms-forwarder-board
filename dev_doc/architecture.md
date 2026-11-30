@@ -22,8 +22,8 @@
                   │  └───────┼─┼────────┘    ┌─────┘
                   │          │ └─────────────┘
                   │    ┌─────▼──────┐    ┌───▼────┐
-                  │    │sms_process │    │web_html│
-                  │    │  .h/.cpp   │    │.h/.cpp │
+                  │    │sms_process │    │web_ui_*│
+                  │    │  .h/.cpp   │    │gen .cpp│
                   │    └────────────┘    └────────┘
          ┌────────▼─────────┐
          │    code.ino      │  (入口: setup + loop)
@@ -82,12 +82,11 @@ server.handleClient()     [code.ino loop]
     │
     ▼
 checkAuth()               [web_handlers.cpp]
-    │  HTTP Basic Auth
-    │  账号: config.webUser
-    │  密码: config.webPass
+    │  authRequire(): Authorization: Bearer <会话令牌 | apiToken>
+    │  会话令牌由 POST /api/login 校验 config.webUser / config.webPass 后签发（绑定客户端 IP）
     ▼
 路由分发:
-    GET  /         → handleRoot()        SPA 主页 (HTML 模板变量替换，含 10 个面板)
+    GET  /         → handleRoot()        SPA 主页 (构建期生成的 gzip 页面，ETag/304，无需登录)
     GET  /tools    → handleRoot()        兼容旧链接，返回同一 SPA 页面
     GET  /sms      → handleRoot()        兼容旧链接，返回同一 SPA 页面
     GET  /api/status → handleApiStatus()  读取缓存的设备/SIM/蜂窝信号状态

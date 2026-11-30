@@ -85,16 +85,18 @@ checkSerial1URC();             // 5. 检查模组URC(短信上报)
 **依赖**: 仅 `<Arduino.h>`
 **被依赖**: 所有其他模块
 
-### PushType 枚举 (0-10)
+### PushType 枚举 (0-11)
 
-表示推送目标平台。值 0 为"未启用"，1-10 对应 10 种推送方式。
+表示推送目标平台。值 0 为"未启用"，1-11 对应 11 种推送方式（最后一个是 `PUSH_TYPE_WECOM = 11`）。
 
 **添加新推送类型**:
-1. 在 `PushType` 枚举末尾添加新值（如 `PUSH_TYPE_NEW = 11`）
+1. 在 `PushType` 枚举末尾添加新值（如 `PUSH_TYPE_NEW = 12`）
 2. 在 `isPushChannelValid()` 添加对应的必填字段校验
-3. 在 `sendToChannel()` 添加 `case PUSH_TYPE_NEW:` 实现
-4. 在 `handleRoot()` 的 HTML 生成中添加 option
-5. 在 HTML JavaScript `updateTypeHint()` 中添加类型提示
+3. 在 `push.cpp` 的 `sendToChannelAttempt()` 添加 `case PUSH_TYPE_NEW:` 实现（公开的 `sendToChannel()` 只负责调用它并记录推送结果）
+4. 把 `api_handlers.cpp` 保存推送配置时 `constrain(…type…, 0, 11)` 的上限改成新值，否则新类型会被截成 11
+5. 在 `web/js/legacy/00-core.js` 的 `PUSH_TYPES`（类型名）和 `PUSH_META`（字段标签、占位符与类型提示）中各添加一项
+6. 在 `web/js/legacy/09-push.js` 的 `configureChannelFields()` 里，把新类型号加进 `url`、`k1`、`k2`、`body` 对应的必填类型列表（如 `[1,2,3,4,7,8,9,11]`）；否则页面不会要求填写新类型的必填字段，空字段也能保存，之后通道静默不转发
+7. 运行 `py -3 tools/webui/build.py`，把 `web/` 和生成物一起提交
 
 ### PushChannel 结构体
 
@@ -303,9 +305,9 @@ smtp.send(msg);
 
 ### 修改指南
 
-- **添加新推送通道**: 在 `PushType` 加枚举 → `isPushChannelValid()` 加校验 → `sendToChannel()` 加 case → Web UI 加选项
-- **修改钉钉/飞书签名逻辑**: 编辑 `dingtalkSign()` 或 `sendToChannel()` 中 FEISHU case
-- **更换 SMTP 库**: 只需修改 `sendEmailNotification()` 函数
+- **添加新推送通道**: 按上文 `PushType` 枚举一节的"添加新推送类型"步骤做（枚举 → `isPushChannelValid()` 校验 → `sendToChannelAttempt()` case → 保存时的类型上限 → Web UI 的类型表和必填列表 → 重新构建）
+- **修改钉钉/飞书签名逻辑**: 编辑 `dingtalkSign()` 或 `sendToChannelAttempt()` 中 FEISHU case
+- **更换 SMTP 库**: 只需修改 `sendEmailAttempt()` 函数（`sendEmailNotification()` 负责配置检查和记录推送结果）
 
 ---
 
@@ -394,16 +396,18 @@ checkSerial1URC() 循环:
 
 | 方法 | 路径 | 处理函数 | Auth | 说明 |
 |---|---|---|---|---|
-| GET | `/` | `handleRoot()` | ✓ | SPA 主页（含 10 个面板） |
-| GET | `/tools` | `handleRoot()` | ✓ | 旧链接兼容，返回同一 SPA 页面 |
-| GET | `/sms` | `handleRoot()` | ✓ | 旧链接兼容，返回同一 SPA 页面 |
-| POST | `/save` | `handleSave()` | ✓ | 保存配置 |
-| POST | `/sendsms` | `handleSendSms()` | ✓ | 网页发送短信 |
-| POST | `/ping` | `handlePing()` | ✓ | Ping 测试 |
-| GET | `/query` | `handleQuery()` | ✓ | 模组/WiFi 信息查询 |
-| GET | `/flight` | `handleFlightMode()` | ✓ | 飞行模式控制 |
-| GET | `/at` | `handleATCommand()` | ✓ | AT 指令调试 |
+| GET / HEAD | `/` | `handleRoot()` | — | SPA 管理页（静态 gzip + ETag，登录在页面内经 `/api/login` 完成，见下文「管理页」） |
+| GET / HEAD | `/tools` | `handleRoot()` | — | 旧链接兼容，返回同一 SPA 页面 |
+| GET / HEAD | `/sms` | `handleRoot()` | — | 旧链接兼容，返回同一 SPA 页面 |
+| POST | `/sendsms` | `handleApiSmsSend()` | ✓ | 旧接口，等同 `/api/sms/send` |
+| POST | `/ping` | `handlePing()` | ✓ + CSRF | Ping 测试 |
+| 任意 | `/query` | `handleQuery()` | ✓ | 模组/WiFi 信息查询 |
+| POST | `/at` | `handleATCommand()` | ✓ + CSRF | AT 指令调试 |
 | GET | `/log` | `handleLog()` | ✓ | 系统日志（JSON 数组） |
+| 任意 | `/modem` | `handleModem()` | ✓ + CSRF | 模组重启、复位等维护操作 |
+| POST | `/wifi` | `handleWifi()` | ✓ + CSRF | 重启 WiFi；热点模式下不关热点，改为立即后台重试已保存网络 |
+
+`/api/*` 接口见 `api_handlers.cpp` 与 [api_reference.md](api_reference.md)。
 
 ### 日志环形缓冲区
 
@@ -420,61 +424,64 @@ checkSerial1URC() 循环:
 
 **行缓冲设计目的**: 避免 `logCapture("A:"); logCaptureLn(B);` 在环形缓冲区中产生两个独立条目。实际只产生一行 `"A: B"`。长度上限用于阻止连续异常输出造成动态内存持续增长。
 
-### 模板变量替换
-
-SPA 页面中的 `%PLACEHOLDER%` 在 `handleRoot()` 中通过 `html.replace()` 替换:
-
-| 占位符 | 数据来源 |
-|---|---|
-| `%IP%` | `WiFi.localIP().toString()` |
-| `%WEB_USER%` / `%WEB_PASS%` | `config.webUser` / `config.webPass` |
-| `%SMTP_SERVER%` ~ `%SMTP_SEND_TO%` | `config.smtp*` |
-| `%ADMIN_PHONE%` | `config.adminPhone` |
-| `%NUMBER_BLACK_LIST%` | `config.numberBlackList` |
-| `%PUSH_CHANNELS%` | 循环生成 5 个通道的 HTML 表单 |
-
 ### 响应格式
 
 | 端点 | Content-Type | 返回格式 |
 |---|---|---|
-| `/` `/tools` `/sms` `/save` | `text/html` | HTML 页面 |
-| `/query` `/flight` `/at` `/ping` | `application/json` | `{"success":bool, "message":"..."}` |
+| `/` `/tools` `/sms` | `text/html`（gzip） | 静态 SPA 页面，不含任何设备数据；数据都由页面经 `/api/*` 读取 |
+| `/query` `/at` `/ping` `/modem` `/wifi` | `application/json` | `{"success":bool, "message":"..."}` |
 | `/log` | `application/json` | `["行1", "行2", ...]` |
 
 ### 修改指南
 
 - **添加新页面**: 在 `web_handlers.cpp` 添加处理函数 → `setup()` 注册路由
-- **修改页面样式**: 编辑 `web_html.cpp` 中的 HTML 模板
+- **修改页面样式**: 编辑 `web/` 下的源码，再运行 `py -3 tools/webui/build.py`（见下节）
 - **添加查询类型**: 在 `handleQuery()` 的 if-else 链中添加新 type
 
 ---
 
-## web_html.h / web_html.cpp — HTML 模板
+## web/ 与 web_ui_gen.h / web_ui_gen.cpp — 管理页
 
 ### 内容说明
 
-**单页应用 (SPA)**：整个项目仅一个 HTML 常量 `htmlPage`（约 500 行），包含 10 个面板：
+**单页应用 (SPA)**：管理台是一个完整的 HTML 页面（内联 CSS 与 JS，不依赖任何外网资源，热点模式下也能离线打开）。
 
-| 面板 ID | 名称 | 功能 |
-|---|---|---|
-| `panel-overview` | 系统概览 | 显示 IP/信号/配置状态 |
-| `panel-account` | 账号管理 | 修改 Web 登录密码 |
-| `panel-email` | 邮件通知 | SMTP 邮件配置 |
-| `panel-push` | 推送通道 | 5 个推送通道配置 |
-| `panel-admin` | 管理员 & 黑名单 | 管理员号码 + 号码黑名单 |
-| `panel-sendsms` | 发送短信 | Web 端发送短信 |
-| `panel-diagnose` | 模组诊断 | ATI/信号/SIM/网络查询 |
-| `panel-network` | 网络测试 | Ping 测试 |
-| `panel-modem` | 模组控制 | 飞行模式开关/模组重启 |
-| `panel-atterm` | AT 终端 | AT 指令交互调试 |
-| `panel-log` | 系统日志 | 实时日志查看（终端风格） |
+| 位置 | 作用 |
+|---|---|
+| `web/manifest.json` | 构建清单：页面外壳（`template`）、CSS 与 JS 的拼接顺序（`css`、`legacyJs`）、模板变量（`AUTHOR_NAME`、`AUTHOR_URL`）、gzip 体积预算 |
+| `web/index.html` | 页面外壳。`<!--#include views/…html-->` 插入 HTML 片段，`<!--#css-->`、`<!--#js-->` 按清单顺序插入样式和脚本；外壳和片段里的 `{{AUTHOR_URL}}` 这类占位符在构建时替换（CSS、JS 原样插入） |
+| `web/views/legacy/*.html` | 各区块的 HTML：图标、登录、侧栏、顶栏、仪表盘、短信、SIM、推送、任务、诊断、设置、配网向导、移动端导航、对话框 |
+| `web/css/legacy/00–08-*.css` | 样式，按原来的 9 段（基础样式加 8 段覆盖层）切开，顺序不能乱：后面的段覆盖前面的 |
+| `web/js/legacy/00–15-*.js` | 脚本，按原页面顺序切成连续的 16 段（基础工具、任务、SIM 标签、Wi‑Fi、认证与导航、状态、短信、SIM、选网、推送、设置与 OTA、诊断、设备操作、诊断查询、对话框、表单与启动）。构建时按顺序拼回**同一个** `(function(){'use strict'; … })()`，所以它们共用一个作用域，函数和变量可以跨文件互相引用，和拆分前完全一样 |
+| `tools/webui/build.py` | 唯一构建器，只用 Python 标准库；Windows 上 `py -3 tools\webui\build.py` 即可 |
+| `code/web_ui_gen.h/.cpp` | 生成物（入库）：`WEB_UI_GZ[]` gzip 字节数组、`WEB_UI_GZ_LEN`、`WEB_UI_ETAG`。首行记录未压缩页面的 SHA-256 |
+| `tools/ui-preview/index.html` | 生成物（入库）：内联模拟 API 的本地预览，双击即可打开 |
 
-**侧边栏**分为"配置"和"工具"两个分组，底部有"修改密码"快捷按钮。JS 通过 `switchPanel(name)` 控制面板显示/隐藏，日志面板激活时自动开始轮询，切换离开后停止。
+**跨区块的代码**：拆分只按原页面顺序切段、不挪动代码，所以下面这些代码不在"看名字该在"的文件里。按页面删除旧文件之前，先把它们迁走：
+- `12-device-actions.js`：顶栏重启 `#tbReboot`，以及设置页的保存 / 清空 Wi‑Fi（`#saveWifiBtn`、`#clearWifiBtn`）和重启（`#rebootBtn`）。
+- `04-auth-nav.js`：全局提示 `toast()`（几乎每个文件都在用）；SMTP 密码显示切换（调用 `09-push.js` 的 `wireSecretToggle`）。
+- `05-status.js`：SIM 状态模型（`SIM_META`、`normalizeSimState`、`simCanManage`、`acceptSimState` 等），`07-sim.js`、`08-operator.js` 大量依赖。
+- `10-settings-ota.js`：推送页的 `#pushForm`、`#emailForm`、`#testEmailBtn`、`#addChannelBtn` 的事件绑定。
+- `15-forms-boot.js`：`markDirty`、推送页的 `#resetPushBtn` 与预览，以及文件末尾启动整个页面的 `checkSession()`。
+
+**发送方式**（`web_handlers.cpp` 的 `handleRoot`，`/`、`/tools`、`/sms` 共用，GET 与 HEAD 都注册）：
+- `Content-Encoding: gzip` + 带长度的 `send_P`：数组在映射 flash 的 `.rodata`，直接写 socket，不在堆上复制整页；gzip 数据含 `0x00`，必须带长度。
+- `ETag` 取页面内容哈希，`Cache-Control: no-cache`：浏览器每次打开或刷新时向设备确认一次，未变化时只回 `304`（`Content-Length` 与 200 一致，符合 RFC 9110 §8.6）。OTA 后哈希变化，重新打开或刷新即拿到新页面；升级前已打开的标签页需要手动刷新。
+- `Accept-Encoding` 按 RFC 9110 解析（不区分大小写，支持 `q` 值和 `*`）。明确不接受 gzip 的客户端（如 wget 默认、ESP32 `HTTPClient`）收到 `200` 加一段 `text/plain` 说明，不会收到二进制；`Accept-Encoding` 缺失时仍发 gzip（避免请求头未采集导致管理台整体不可用）。
+- 命令行查看页面请用 `curl --compressed` 或 `wget --compression=auto`；脚本做存活检测建议用无需登录的 `GET /api/brand`。
+- 需要采集的请求头在 `auth.cpp` 的 `authBegin()` 里登记：`Authorization`、`Accept-Encoding`、`If-None-Match`。
 
 ### 修改指南
 
-- 直接编辑 `web_html.cpp` 中的 `R"rawliteral(...)rawliteral"` 块
-- HTML 中的 `"` 在 `R"rawliteral"` 中不需要转义
-- 需要动态内容的地方使用 `%PLACEHOLDER%`，在对应 handler 中 replace
+1. 编辑 `web/` 下的源码。新增的 `.css`、`.js` 要写进 `web/manifest.json`，新增的 HTML 片段要在 `web/index.html` 里 include（只有 `index.html` 能写 `<!--#…-->` 指令，片段里不能）；`web/` 下任何没被用到的 `.css`、`.js`、`.html` 都会让构建失败，避免漏掉。文件末尾有没有换行不影响页面。
+   - `legacyJs` 各文件之间只用换行拼接，所以文件开头（跳过空白和注释后）不能是 `(`、`[`、`` ` ``、`+`、`-`、`/`，否则会接到上一个文件的最后一条语句上（`13-diagnostics-query.js` 末尾就没有分号）；确实需要时写成 `;(…`，构建会检查。
+   - `index.html` 和 HTML 片段里的 `<!--` 注释必须闭合，而且不能嵌套：HTML 注释一直延续到下一个 `-->`，没闭合的 `<!--` 会把后面的内容（可能连同脚本）整段注释掉。所以也不能用注释"注释掉"一条 `<!--#…-->` 指令；要停用某个片段，就删掉那条 include，并把片段文件删掉或移出 `web/`。构建会检查并报出行号。
+2. 运行 `py -3 tools/webui/build.py`：页面有变化时重写 `code/web_ui_gen.cpp`，并刷新 `tools/ui-preview/index.html`。
+3. 把 `web/` 和两个生成物一起提交。CI 与 `factory/build_firmware.ps1` 会运行 `build.py --check`：重算未压缩页面的哈希、把已提交的数组解压后逐字节比对、确认生成文件与 build.py 的输出逐字一致（ETag、长度、格式）、检查离线约束与体积预算，任何一项不符即失败。
+4. 不要手改 `code/web_ui_gen.*`。不同机器的 zlib 实现不同（如 Windows Python 的 zlib-ng 与 Linux 的系统 zlib），压缩字节会不同，所以新鲜度只按未压缩页面的哈希判断；页面没变时 `build.py` 不会重写生成文件。
+
+其他命令：`--check`（只校验）、`--out DIR`（输出未压缩的 `index.html` 与 `app.js`，供 CI 的 `node --check` 和 `acorn --ecma2017` 做语法检查；它们报的行列号指 `app.js`，本地用 `--out` 生成后对照即可找到对应源文件）、`--preview`（只重建预览）、`--report`（逐个源文件的体积明细）、`--force`（强制重写）。
+
+脚本语法基线是 ES2017（兼容较老的 iOS Safari、安卓 WebView 和微信内置浏览器），不要使用 `?.`、`??`、对象展开 `{...x}`、`catch {}` 省略参数等更新的语法，CI 会拦下。
 
 ---

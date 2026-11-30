@@ -1,0 +1,14 @@
+<header class="topbar">
+<div class="top-title"><p class="eyebrow">LOCAL OPERATIONS</p><h1 id="viewTitle">仪表盘</h1></div>
+<div class="telemetry" aria-label="实时设备状态">
+<div class="telemetry-item"><span>Operator</span><strong id="topOperator">--</strong></div>
+<div class="telemetry-item"><span>Active SIM</span><strong id="topSim">--</strong></div>
+<div class="top-signals" role="group" aria-label="信号强度">
+<div id="topWifiSignal" class="top-sig wifi" data-level="0" role="img" aria-label="Wi-Fi 信号未知" title="Wi-Fi 信号未知"><span class="top-sig-tag" aria-hidden="true">Wi-Fi</span><span class="top-sig-bars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span></div><span id="topWifi" class="sr">Wi-Fi 信号未知</span>
+<div id="topSignal" class="top-sig cell" data-level="0" role="img" aria-label="4G 蜂窝信号未知" title="4G 蜂窝信号未知"><span class="top-sig-tag" aria-hidden="true">4G</span><span class="top-sig-bars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span></div>
+</div>
+<button id="tbReboot" class="top-toggle" type="button" title="重启设备" aria-label="重启设备"><svg class="ico"><use href="#i-reboot"/></svg></button>
+<div id="topSimState" class="sim-state-pill" data-state="unknown" role="status" aria-label="SIM 状态未知"><span class="dot"></span><span id="topSimStateText">SIM 检测中</span></div>
+<div class="live-state"><span id="liveDot" class="dot"></span><span id="liveText">连接中</span></div>
+</div>
+</header>

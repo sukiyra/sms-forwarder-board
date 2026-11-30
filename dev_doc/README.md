@@ -31,7 +31,7 @@
 2. **长短信合并** — 支持多段长短信（最多 10 段）自动拼合，30 秒超时保护
 3. **多通道推送** — 同时支持最多 5 个推送通道，可独立配置推送到不同平台
 4. **邮件通知** — 通过 SMTP 发送通知邮件（QQ 邮箱等）
-5. **Web 管理** — 单页应用 (SPA)，侧边栏导航 + HTTP Basic Auth 保护
+5. **Web 管理** — 单页应用 (SPA)，侧边栏导航 + 登录会话令牌（Bearer）保护
 6. **系统日志** — Web 端实时查看设备串口日志，自动刷新，最多保留 80 行且单行最多 320 字节
 7. **管理员命令** — 通过短信远程执行 SMS:发送 和 RESET 命令（仅限管理员号码）
 8. **号码黑名单** — 支持按号码过滤骚扰短信
@@ -60,7 +60,7 @@ code/
 ├── config_types.h        # 枚举/结构体/常量定义（无依赖）
 ├── globals.h / .cpp      # 全局变量 + 引脚定义 + 公共头文件
 ├── config.h / .cpp       # NVS 配置存取、配置校验
-├── auth.h / .cpp         # Cookie 会话、CSRF 防护、登录限流
+├── auth.h / .cpp         # Bearer 会话令牌（绑定客户端 IP）、API 令牌、登录失败逐次加倍锁定
 ├── api_handlers.h / .cpp # 状态、短信、eSIM、运营商与配置 API
 ├── modem.h / .cpp        # 模组 AT 指令、电源控制、短信发送
 ├── push.h / .cpp         # 多通道推送、邮件通知、加密工具函数
@@ -69,7 +69,7 @@ code/
 ├── esim_manager.h / .cpp # eUICC Profile 枚举、切换任务、EID 读取与删除（通道三级降级）
 ├── operator_manager.*    # 异步扫描、手动选网与自动选网任务
 ├── web_handlers.h / .cpp # HTTP 请求处理器 + 日志环形缓冲区
-├── web_html.h / .cpp     # SPA HTML 页面模板（单页 10 个面板）
+├── web_ui_gen.h / .cpp   # 管理页 gzip 字节数组（由 tools/webui/build.py 从 web/ 生成，勿手改）
 ├── discovery.h / .cpp    # UDP 37888 局域网设备发现
 ├── ota_manager.h / .cpp  # GitHub Release 在线升级、摘要校验与回滚确认
 ├── ota_policy.h / .cpp   # 可在主机测试的版本与资产校验策略
@@ -80,7 +80,7 @@ code/
 
 ```powershell
 # 编译
-arduino-cli compile --fqbn esp32:esp32:makergo_c3_supermini --build-property upload.maximum_size=2031616 --output-dir ".\build" ".\code"
+arduino-cli compile --fqbn esp32:esp32:makergo_c3_supermini --build-property upload.maximum_size=1966080 --output-dir ".\build" ".\code"
 
 # 烧录
 arduino-cli upload --fqbn esp32:esp32:makergo_c3_supermini --port COM3 --input-dir ".\build" ".\code"
@@ -120,4 +120,4 @@ loop()
 - **日志行缓冲**：`logCapture()` 将输出追加到行缓冲区，仅 `logCaptureLn()` 提交整行到环形缓冲区，避免非换行输出被误拆成多行
 - **日志环形缓冲区**：80 行容量、单行 320 字节上限，循环覆盖，通过 `/log` 端点以 JSON 返回，Web 端每 2 秒自动刷新
 - **模块化设计**：每个 .h/.cpp 对承担单一职责，便于增减功能和问题定位
-- **HTML 模板分离**：HTML 字符串常量单独存于 `web_html.cpp`，便于 UI 修改而不影响逻辑代码
+- **界面源码分离**：管理页源码放在仓库根目录 `web/`，按区块拆成页面外壳、HTML 片段、CSS 与 JS 文件（`web/manifest.json` 定义顺序），由 `tools/webui/build.py`（只依赖 Python 标准库）拼成单个页面并生成 gzip 字节数组 `code/web_ui_gen.cpp`，固件按 ETag/304 发送；改界面不影响逻辑代码

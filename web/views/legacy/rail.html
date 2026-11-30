@@ -1,0 +1,17 @@
+<aside class="rail" aria-label="主导航">
+<div class="brand"><span class="brand-mark" data-brand-mark>SF</span><div><strong data-brand-title>SMS FWD</strong><small data-brand-sub>愿你天黑有灯,下雨有伞</small></div></div>
+<nav class="rail-nav">
+<div class="nav-group">值守</div>
+<button class="nav-btn active" data-view="dashboard"><svg class="ico"><use href="#i-grid"/></svg><span>仪表盘</span></button>
+<button class="nav-btn" data-view="sms"><svg class="ico"><use href="#i-msg"/></svg><span>短信收件箱</span><b id="navUnread" class="badge" hidden>0</b></button>
+<div class="nav-group">连接</div>
+<button class="nav-btn" data-view="esim"><svg class="ico"><use href="#i-sim"/></svg><span>SIM 管理</span></button>
+<button class="nav-btn" data-view="push"><svg class="ico"><use href="#i-link"/></svg><span>通知通道</span></button>
+<div class="nav-group">设备</div>
+<button class="nav-btn" data-view="tasks"><svg class="ico"><use href="#i-clock"/></svg><span>定时任务</span></button>
+<button class="nav-btn" data-view="diagnostics"><svg class="ico"><use href="#i-pulse"/></svg><span>诊断中心</span></button>
+<button class="nav-btn" data-view="settings"><svg class="ico"><use href="#i-set"/></svg><span>系统设置</span></button>
+</nav>
+<div class="rail-foot"><div class="rail-device"><strong id="railDevice">ESP32 网关</strong><span id="railIp">--</span></div><p class="muted" style="font-size:10px;margin:0 0 8px">By <a href="{{AUTHOR_URL}}" target="_blank" rel="noopener" style="color:inherit">{{AUTHOR_NAME}}</a></p>
+<button id="logoutBtn" class="btn ghost logout"><svg class="ico"><use href="#i-out"/></svg><span>退出登录</span></button></div>
+</aside>

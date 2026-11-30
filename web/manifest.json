@@ -1,0 +1,41 @@
+{
+  "_comment": "Web UI build manifest for tools/webui/build.py. Edit sources under web/, then run: py -3 tools/webui/build.py. css and legacyJs are concatenation orders; HTML fragments are pulled in by <!--#include--> in the template.",
+  "template": "index.html",
+  "css": [
+    "css/legacy/00-base.css",
+    "css/legacy/01-readability.css",
+    "css/legacy/02-notification-editor.css",
+    "css/legacy/03-wifi-discovery.css",
+    "css/legacy/04-phone-layout.css",
+    "css/legacy/05-network-health.css",
+    "css/legacy/06-refined-layout.css",
+    "css/legacy/07-design-refresh.css",
+    "css/legacy/08-wifi-retry.css"
+  ],
+  "legacyJs": [
+    "js/legacy/00-core.js",
+    "js/legacy/01-tasks.js",
+    "js/legacy/02-sim-label.js",
+    "js/legacy/03-wifi.js",
+    "js/legacy/04-auth-nav.js",
+    "js/legacy/05-status.js",
+    "js/legacy/06-sms.js",
+    "js/legacy/07-sim.js",
+    "js/legacy/08-operator.js",
+    "js/legacy/09-push.js",
+    "js/legacy/10-settings-ota.js",
+    "js/legacy/11-diagnostics.js",
+    "js/legacy/12-device-actions.js",
+    "js/legacy/13-diagnostics-query.js",
+    "js/legacy/14-dialogs.js",
+    "js/legacy/15-forms-boot.js"
+  ],
+  "vars": {
+    "AUTHOR_NAME": "sukiyra",
+    "AUTHOR_URL": "https://github.com/sukiyra/sms-forwarder-board"
+  },
+  "budget": {
+    "gzipWarnBytes": 62000,
+    "gzipFailBytes": 65536
+  }
+}

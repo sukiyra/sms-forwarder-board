@@ -1,0 +1,4 @@
+/* WiFi auto-reconnect status in hotspot mode */
+.wifi-retry{display:flex;align-items:flex-start;gap:11px;margin:0 0 16px;padding:12px 14px;border:1px solid rgba(94,177,255,.28);border-radius:12px;color:#d3e8ff;background:rgba(94,177,255,.07);font-size:13px;line-height:1.6}.wifi-retry .dot{flex:none;margin-top:6px;background:var(--blue);box-shadow:0 0 0 4px rgba(94,177,255,.18);animation:simPulse 1.2s ease-in-out infinite}.wifi-retry[data-state="connected"]{border-color:rgba(61,220,151,.32);color:#c9f5e1;background:rgba(61,220,151,.08)}.wifi-retry[data-state="connected"] .dot{background:var(--green);box-shadow:0 0 0 4px rgba(61,220,151,.18);animation:none}
+@media(max-width:760px){.login-box{padding:24px 20px;border-radius:20px}.mobile-nav{background:rgba(9,11,16,.88);backdrop-filter:blur(18px);border-top-color:var(--line)}}
+@media(prefers-reduced-motion:reduce){.wifi-retry .dot{animation:none}}

@@ -24,6 +24,7 @@ bool wifiConnectAll();
 void wifiStartAp();
 void wifiMaintenanceLoop();
 bool wifiProvisioningMode();
+String wifiApRetryJson();
 bool wifiStartScan(String &message);
 String wifiScanStatusJson();
 bool wifiStartConnectionTest(const String &ssid, const String &pass, String &message);

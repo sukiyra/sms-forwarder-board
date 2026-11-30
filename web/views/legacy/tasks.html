@@ -1,0 +1,21 @@
+<section id="view-tasks" class="view" hidden>
+<div class="section-head"><div><h2>定时任务</h2><p>最多 10 个，按北京时间（UTC+8）执行，执行记录见诊断中心日志。</p></div><div class="toolbar"><button id="taskNewBtn" class="btn accent" type="button">添加任务</button><span id="taskSummary" class="badge">未配置</span></div></div>
+<article class="card">
+<div class="task-head-row"><span>任务名称</span><span>类型</span><span>执行周期</span><span>下次执行</span><span style="text-align:right">操作</span></div>
+<div id="taskList" class="task-list"><div class="empty">暂无任务，点击右上角“添加任务”创建。</div></div>
+</article>
+</section>
+<div id="taskModal" class="modal-wrap" hidden><div class="modal" style="width:min(560px,100%)">
+<h2 id="taskModalTitle">添加任务</h2>
+<label class="field"><span>任务名称</span><input id="tmName" class="input" maxlength="24" placeholder="例如：每日重启"></label>
+<div class="form-grid">
+<label class="field"><span>任务类型</span><select id="tmType" class="input"><option value="1">定时重启</option><option value="2">AT 命令</option><option value="3">HTTP 访问</option></select></label>
+<label class="field"><span>执行周期</span><select id="tmMode" class="input"><option value="0">每隔</option><option value="1">每天</option><option value="2">每周</option><option value="3">每月</option></select></label>
+</div>
+<div id="tmIntervalRow" class="form-grid"><label class="field"><span>间隔数值</span><input id="tmValue" class="input" type="number" min="1" value="1"></label><label class="field"><span>单位</span><select id="tmUnit" class="input"><option value="1">秒</option><option value="60">分钟</option><option value="3600" selected>小时</option><option value="86400">天</option><option value="2592000">月（30天）</option></select></label></div>
+<div id="tmClockRow" class="form-grid" hidden><label class="field"><span>执行时间（北京时间）</span><input id="tmTime" class="input" type="time" value="01:30"></label><label class="field" id="tmSubField" hidden><span id="tmSubLabel">星期</span><select id="tmSub" class="input"><option value="1">周一</option><option value="2">周二</option><option value="3">周三</option><option value="4">周四</option><option value="5">周五</option><option value="6">周六</option><option value="0">周日</option></select></label></div>
+<div id="tmMdayField" class="field" hidden style="max-width:180px"><span>每月几号（1–28）</span><input id="tmMday" class="input" type="number" min="1" max="28" value="1"></div>
+<label class="field"><span id="tmParamLabel">参数（AT 命令或 URL）</span><input id="tmParam" class="input" placeholder="重启类型留空"></label>
+<div id="tmHttpRow" hidden><div class="form-grid"><label class="field"><span>请求方法</span><select id="tmMethod" class="input"><option value="0">GET</option><option value="1">POST</option></select></label></div><label class="field"><span>自定义请求头（每行 Name: value）</span><textarea id="tmHdrs" class="input" rows="3" placeholder="Authorization: Bearer xxxx"></textarea></label><label class="field"><span>POST 请求体</span><textarea id="tmBody" class="input" rows="3"></textarea></label></div>
+<div class="btn-row" style="justify-content:flex-end;margin-top:6px"><button id="tmCancel" class="btn" type="button">取消</button><button id="tmSave" class="btn accent" type="button">保存任务</button></div>
+</div></div>

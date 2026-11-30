@@ -43,6 +43,9 @@ void setup() {
   server.on("/", HTTP_GET, handleRoot);
   server.on("/tools", HTTP_GET, handleRoot);
   server.on("/sms", HTTP_GET, handleRoot);
+  server.on("/", HTTP_HEAD, handleRoot);
+  server.on("/tools", HTTP_HEAD, handleRoot);
+  server.on("/sms", HTTP_HEAD, handleRoot);
   server.on("/query", handleQuery);
   server.on("/at", HTTP_POST, handleATCommand);
   server.on("/log", HTTP_GET, handleLog);
@@ -154,11 +157,16 @@ void loop() {
 }
 
 // 自定义任务:按小时间隔定时执行 重启/AT/HTTP
-static void runCustomTask(int i) {
+// recorded: the run time reached NVS. A restart without it would run again right after
+// boot (last run still old) and could loop, so it is skipped instead.
+static void runCustomTask(int i, bool recorded) {
   const CustomTask &t = config.tasks[i];
   if (t.type == TASK_RESTART) {
+    if (!recorded) {
+      logCaptureLn(String("自定义任务") + String(i + 1) + ": 定时重启跳过，无法保存执行时间（存储空间已满？）");
+      return;
+    }
     logCaptureLn(String("自定义任务") + String(i + 1) + ": 定时重启设备");
-    configRecordTaskRun(i, time(nullptr));
     delay(500);
     ESP.restart();
   } else if (t.type == TASK_AT) {
@@ -247,8 +255,8 @@ static void checkCustomTasks() {
       if (at > 0) due = (local >= at) && (last == 0 || (time_t)last + kLocalTzOffsetSec < at);
     }
     if (!due) continue;
-    configRecordTaskRun(i, (uint32_t)now);
-    runCustomTask(i);
+    const bool recorded = configRecordTaskRun(i, (uint32_t)now);
+    runCustomTask(i, recorded);
   }
 }
 

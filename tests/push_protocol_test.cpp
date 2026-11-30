@@ -106,6 +106,104 @@ int main() {
   }
   assert(reconstructed == longText);
 
+  // Custom notification body format (config.notifyTemplate).
+  context.test = false;
+  std::string rendered;
+  assert(renderTextTemplate("【{profile}】{sender}\n号码：{receiver}\n{receive_status}\n{message}",
+                            "+861", "body", "t", context, rendered));
+  assert(rendered == "【WEBBING】+861\n号码：+8613800138000\n分段不完整，请核对正文\nbody");
+  // Composite labels skip empty parts; with them the web editor's starter template
+  // (FORMAT_STARTER in web/js/legacy/15-forms-boot.js) reproduces the built-in text
+  // whenever sender, receiver, time and message are all non-empty (otherwise the
+  // starter drops a line where the built-in text prints a placeholder such as 时间未知).
+  assert(simInfoLabel(context) == "WEBBING · eSIM / eUICC");
+  assert(carrierInfoLabel(context) == "中国联通 [46001]");
+  assert(deviceInfoLabel(context) == "短信网关 · ML307A · D869B7E05380");
+  const std::string starter =
+      "短信转发 · {event}\n发送者：{sender}\n接收号码：{receiver}（卡内号码，未验证）\n接收卡：{sim_info}\n"
+      "运营商：{carrier_info}\nICCID：尾号 {iccid_tail}\n设备：{device_info}\n时间：{display_time}\n"
+      "接收状态：{receive_status}\n\n内容：\n{message}";
+  for (bool complete : {false, true}) {
+    context.complete = complete;
+    assert(renderTextTemplate(starter, "+861", "body", "2026-09-06T12:20:02Z", context, rendered));
+    assert(rendered == notificationDefaultText("+861", "body", "2026-09-06T12:20:02Z", context));
+  }
+  context.complete = false;
+  NotificationContext partial;
+  partial.simType = "实体 SIM";
+  partial.plmn = "46000";
+  partial.device = "D";
+  partial.deviceId = "ID";
+  assert(renderTextTemplate("{event}|{sim_info}|{carrier_info}|{device_info}", "s", "m", "t", partial, rendered));
+  assert(rendered == "收到新短信|实体 SIM|[46000]|D · ID");
+  assert(notificationDefaultText("s", "m", "t", partial).find("设备：D · ID\n") != std::string::npos);
+  partial.test = true;
+  assert(renderTextTemplate("{event}", "s", "m", "t", partial, rendered) && rendered == "测试通知");
+  assert(hasVisibleText(" x") && !hasVisibleText(" \t\n\v\f\r") && !hasVisibleText(""));
+  NotificationContext sparse;
+  // Lines whose placeholders are all empty disappear; plain and blank lines stay;
+  // unknown markers and placeholder-looking SMS text stay literal.
+  assert(renderTextTemplate("A {receiver}\n\nB {unknown}\n{receive_status}\n{message}", "s",
+                            "m {sender}", "", sparse, rendered));
+  assert(rendered == "\nB {unknown}\nm {sender}");
+  assert(renderTextTemplate("{receiver}{sender}", "s", "m", "", sparse, rendered) && rendered == "s");
+  assert(renderTextTemplate("x\n{notification}", "s", "m", "t", sparse, rendered));
+  assert(rendered == "x\n" + notificationDefaultText("s", "m", "t", sparse));
+  assert(!renderTextTemplate("{message}{message}{message}", "s", std::string(6000, 'x'), "t",
+                             sparse, rendered));
+  // The render cap applies to the final text, newlines included.
+  assert(renderTextTemplate("{message}", "s", std::string(kMaxRenderedTextBytes, 'x'), "t", sparse, rendered));
+  assert(rendered.size() == kMaxRenderedTextBytes);
+  assert(!renderTextTemplate("{message}", "s", std::string(kMaxRenderedTextBytes + 1, 'x'), "t",
+                             sparse, rendered));
+  assert(!renderTextTemplate("x\n{message}", "s", std::string(kMaxRenderedTextBytes - 1, 'x'), "t",
+                             sparse, rendered));
+  assert(notificationText("s", "m", "t", sparse) == notificationDefaultText("s", "m", "t", sparse));
+  sparse.textTemplate = "{sender}: {message}";
+  assert(notificationText("s", "m", "t", sparse) == "s: m");
+  sparse.textTemplate = "{receiver}\n{plmn}";  // Renders to nothing -> built-in format.
+  assert(notificationText("s", "m", "t", sparse) == notificationDefaultText("s", "m", "t", sparse));
+  sparse.textTemplate = " \v\f";  // Whitespace only -> built-in format.
+  assert(notificationText("s", "m", "t", sparse) == notificationDefaultText("s", "m", "t", sparse));
+  sparse.textTemplate = "{message}{message}{message}";  // Over 4 KB -> built-in format.
+  assert(notificationText("s", std::string(2000, 'x'), "t", sparse) ==
+         notificationDefaultText("s", std::string(2000, 'x'), "t", sparse));
+  sparse.textTemplate = "{sender}\n{message}";
+  assert(!deserializeJson(doc, renderJsonTemplate(R"({"text":"{notification}"})", "s", "m", "t", sparse)));
+  assert(doc["text"] == "s\nm");
+  const auto customShort = wecomPayloads("s", "short", "t", sparse);
+  assert(customShort.size() == 1 && !deserializeJson(doc, customShort.front()));
+  assert(doc["text"]["content"] == "s\nshort");
+  reconstructed.clear();
+  const std::string mediumText = longText.substr(0, 3000);  // 300 whole "测🙂试" units, under the 4 KB cap.
+  const auto customParts = wecomPayloads("sender", mediumText, "t", sparse);
+  assert(customParts.size() > 1);
+  for (size_t i = 0; i < customParts.size(); ++i) {
+    assert(!deserializeJson(doc, customParts[i]));
+    const auto content = doc["text"]["content"].as<std::string>();
+    assert(content.size() <= 2048);
+    const std::string prefix = "分段 " + std::to_string(i + 1) + "/" + std::to_string(customParts.size()) + "\n";
+    assert(content.compare(0, prefix.size(), prefix) == 0);
+    reconstructed += content.substr(prefix.size());
+  }
+  assert(reconstructed == "sender\n" + mediumText);
+  // A custom render over the cap falls back to the built-in split: every part keeps
+  // the heading, and the parts together carry the whole message.
+  const auto fallbackParts = wecomPayloads("sender", longText, "t", sparse);
+  assert(fallbackParts.size() > 1);
+  reconstructed.clear();
+  for (size_t i = 0; i < fallbackParts.size(); ++i) {
+    assert(!deserializeJson(doc, fallbackParts[i]));
+    const std::string content = doc["text"]["content"].as<std::string>();
+    assert(content.find("短信转发 · 收到新短信\n发送者：sender\n") == 0);
+    const std::string marker =
+        "分段 " + std::to_string(i + 1) + "/" + std::to_string(fallbackParts.size()) + "\n内容：\n";
+    const size_t at = content.find(marker);
+    assert(at != std::string::npos);
+    reconstructed += content.substr(at + marker.size());
+  }
+  assert(reconstructed == longText);
+
   assert(evaluateResponse(200, R"({"errcode":0,"errmsg":"ok"})", true).ok);
   const auto rejected = evaluateResponse(200, R"({"errcode":40008,"errmsg":"invalid message type"})", true);
   assert(!rejected.ok && !rejected.retryable);
@@ -135,5 +233,5 @@ int main() {
   assert(schedule.ready(now + 40000U));
   assert(!schedule.retry(now + 40000U));
 
-  std::cout << "PASS: notification metadata, templates, HTML/JSON escaping, timestamps, UTF-8 payload limits, API errors and retries\n";
+  std::cout << "PASS: notification metadata, templates, custom body format, HTML/JSON escaping, timestamps, UTF-8 payload limits, API errors and retries\n";
 }

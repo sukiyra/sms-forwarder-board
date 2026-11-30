@@ -5,28 +5,41 @@
 // 保存配置到NVS。
 // 空槽位不写键并主动清理旧键:全量写约230个键会把默认20KB的NVS
 // 分区碎片化,导致新字符串(如apiToken)找不到连续条目而写入失败。
+// 写入失败（多为 NVS 空间不足）时 NVS 保留旧值；记下来让调用方如实报告。
+static bool saveFailed = false;
+static void noteWrite(size_t written) {
+  if (written == 0) saveFailed = true;
+}
 static bool putStrIf(const String &key, const String &value) {
-  if (value.length() > 0) return preferences.putString(key.c_str(), value);
-  return preferences.remove(key.c_str()) || true;
+  if (value.length() > 0) {
+    const bool ok = preferences.putString(key.c_str(), value) == value.length();
+    if (!ok) saveFailed = true;
+    return ok;
+  }
+  preferences.remove(key.c_str());
+  return true;
+}
+// Stores "" explicitly so a cleared value is not replaced by the load-time default.
+// putString returns 0 for "", so success is checked by reading the key back.
+static void putStrKeep(const char *key, const String &value) {
+  if (value.length() > 0) {
+    if (preferences.putString(key, value) != value.length()) saveFailed = true;
+    return;
+  }
+  preferences.putString(key, "");
+  if (!preferences.isKey(key) || preferences.getString(key, "-").length() > 0) saveFailed = true;
 }
 
-void saveConfig() {
-  preferences.begin("sms_config", false);
-  putStrIf("apiToken", config.apiToken);
-  putStrIf("smtpServer", config.smtpServer);
-  preferences.putInt("smtpPort", config.smtpPort);
-  putStrIf("smtpUser", config.smtpUser);
-  putStrIf("smtpPass", config.smtpPass);
-  putStrIf("smtpSendTo", config.smtpSendTo);
-  putStrIf("adminPhone", config.adminPhone);
-  preferences.putString("webUser", config.webUser);
-  preferences.putString("webPass", config.webPass);
-  putStrIf("numBlkList", config.numberBlackList);
+// lastRun 缓存:调度器每分钟询问全部任务,避免反复打开 NVS 读 flash
+static uint32_t s_taskLastRunCache[MAX_CUSTOM_TASKS];
+static bool s_taskLastRunLoaded[MAX_CUSTOM_TASKS];
+
+static void writeWifiNets() {
   for (int i = 0; i < WIFI_NETS_MAX; i++) {
     String prefix = "wifi" + String(i);
     const char *wkeys[] = {"ssid", "pass", "ip", "gw", "mask", "dns"};
     if (config.wifiNets[i].ssid.length() > 0) {
-      preferences.putString((prefix + "ssid").c_str(), config.wifiNets[i].ssid);
+      noteWrite(preferences.putString((prefix + "ssid").c_str(), config.wifiNets[i].ssid));
       putStrIf((prefix + "pass"), config.wifiNets[i].pass);
       putStrIf((prefix + "ip"), config.wifiNets[i].ip);
       putStrIf((prefix + "gw"), config.wifiNets[i].gw);
@@ -36,29 +49,63 @@ void saveConfig() {
       for (const char *k : wkeys) preferences.remove((prefix + k).c_str());
     }
   }
+  // The list now holds the old single-network keys' value (loadConfig migrated them);
+  // drop them once it is stored, or a cleared list would bring the old network back.
+  if (!saveFailed) {
+    preferences.remove("webWifiSsid");
+    preferences.remove("webWifiPass");
+  }
+}
+
+bool saveWifiConfig() {
+  saveFailed = !preferences.begin("sms_config", false);
+  if (!saveFailed) writeWifiNets();
+  preferences.end();
+  logCaptureLn(saveFailed ? "WiFi 列表保存失败(NVS空间不足?)" : "WiFi 列表已保存");
+  return !saveFailed;
+}
+
+bool saveConfig() {
+  saveFailed = !preferences.begin("sms_config", false);
+  putStrIf("apiToken", config.apiToken);
+  putStrIf("smtpServer", config.smtpServer);
+  noteWrite(preferences.putInt("smtpPort", config.smtpPort));
+  putStrIf("smtpUser", config.smtpUser);
+  putStrIf("smtpPass", config.smtpPass);
+  putStrIf("smtpSendTo", config.smtpSendTo);
+  putStrIf("adminPhone", config.adminPhone);
+  noteWrite(preferences.putString("webUser", config.webUser));
+  noteWrite(preferences.putString("webPass", config.webPass));
+  putStrIf("numBlkList", config.numberBlackList);
+  writeWifiNets();
   putStrIf("brandTitle", config.brandTitle);
-  putStrIf("brandSub", config.brandSub);
-  preferences.putUChar("pollSeconds", config.pollSeconds);
+  putStrKeep("brandSub", config.brandSub);
+  putStrIf("notifyTpl", config.notifyTemplate);
+  noteWrite(preferences.putUChar("pollSeconds", config.pollSeconds));
   for (int i = 0; i < MAX_CUSTOM_TASKS; i++) {
     String p = "task" + String(i);
     const CustomTask &t = config.tasks[i];
     if (t.type != TASK_NONE) {
-      preferences.putUChar((p + "type").c_str(), t.type);
+      noteWrite(preferences.putUChar((p + "type").c_str(), t.type));
       putStrIf((p + "name"), t.name);
-      preferences.putUChar((p + "mode").c_str(), t.mode);
-      preferences.putUInt((p + "secs").c_str(), t.intervalSeconds);
-      preferences.putUChar((p + "hour").c_str(), t.hour);
-      preferences.putUChar((p + "min").c_str(), t.minute);
-      preferences.putUChar((p + "wday").c_str(), t.weekday);
-      preferences.putUChar((p + "mday").c_str(), t.dayOfMonth);
+      noteWrite(preferences.putUChar((p + "mode").c_str(), t.mode));
+      // Old firmware kept hours in "interval"; loadConfig falls back to it when secs is 0.
+      if (preferences.putUInt((p + "secs").c_str(), t.intervalSeconds)) preferences.remove((p + "interval").c_str());
+      else saveFailed = true;
+      noteWrite(preferences.putUChar((p + "hour").c_str(), t.hour));
+      noteWrite(preferences.putUChar((p + "min").c_str(), t.minute));
+      noteWrite(preferences.putUChar((p + "wday").c_str(), t.weekday));
+      noteWrite(preferences.putUChar((p + "mday").c_str(), t.dayOfMonth));
       putStrIf((p + "param"), t.param);
-      preferences.putUChar((p + "hm").c_str(), t.httpMethod);
+      noteWrite(preferences.putUChar((p + "hm").c_str(), t.httpMethod));
       putStrIf((p + "hdrs"), t.headers);
       putStrIf((p + "tbody"), t.body);
     } else {
       static const char *keys[] = {"type", "name", "mode", "secs", "hour", "min",
                                    "wday", "mday", "param", "hm", "hdrs", "tbody", "interval", "last"};
       for (const char *k : keys) preferences.remove((p + k).c_str());
+      // A task added later in this slot must not inherit the deleted task's last run.
+      s_taskLastRunLoaded[i] = false;
     }
   }
   for (int i = 0; i < MAX_PUSH_CHANNELS; i++) {
@@ -66,8 +113,8 @@ void saveConfig() {
     const PushChannel &ch = config.pushChannels[i];
     bool used = ch.enabled || ch.url.length() || ch.key1.length() || ch.key2.length() || ch.customBody.length();
     if (used) {
-      preferences.putBool((prefix + "en").c_str(), ch.enabled);
-      preferences.putUChar((prefix + "type").c_str(), (uint8_t)ch.type);
+      noteWrite(preferences.putBool((prefix + "en").c_str(), ch.enabled));
+      noteWrite(preferences.putUChar((prefix + "type").c_str(), (uint8_t)ch.type));
       putStrIf((prefix + "url"), ch.url);
       putStrIf((prefix + "name"), ch.name);
       putStrIf((prefix + "k1"), ch.key1);
@@ -78,11 +125,19 @@ void saveConfig() {
       for (const char *k : keys) preferences.remove((prefix + k).c_str());
     }
   }
+  // Channel 1 now holds the old single-URL setting (migrated by loadConfig); drop it once
+  // stored, or deleting or disabling channel 1 would bring the old URL back on next load.
+  if (!saveFailed) {
+    preferences.remove("httpUrl");
+    preferences.remove("barkMode");
+  }
 
   preferences.end();
   nvs_stats_t st = {};
   nvs_get_stats("nvs", &st);
-  logCaptureLn(String("配置已保存, NVS剩余条目=") + String(st.free_entries));
+  logCaptureLn(String(saveFailed ? "配置保存失败(NVS空间不足?), NVS剩余条目=" : "配置已保存, NVS剩余条目=") +
+               String(st.free_entries));
+  return !saveFailed;
 }
 
 // 从NVS加载配置
@@ -118,6 +173,7 @@ void loadConfig() {
   }
   config.brandTitle = preferences.getString("brandTitle", "SMS FWD");
   config.brandSub = preferences.getString("brandSub", "愿你天黑有灯,下雨有伞");
+  config.notifyTemplate = preferences.isKey("notifyTpl") ? preferences.getString("notifyTpl", "") : String();
   for (int i = 0; i < MAX_CUSTOM_TASKS; i++) {
     String p = "task" + String(i);
     config.tasks[i].type = preferences.getUChar((p + "type").c_str(), TASK_NONE);
@@ -214,12 +270,11 @@ bool isConfigValid() {
 
 // 获取当前设备URL
 String getDeviceUrl() {
-  return "http://" + WiFi.localIP().toString() + "/";
+  IPAddress ip = WiFi.localIP();
+  // 只开着配置热点、STA 还没连上时 localIP 是 0.0.0.0,此时给出热点地址
+  if (ip[0] == 0 && (WiFi.getMode() & WIFI_MODE_AP)) ip = WiFi.softAPIP();
+  return "http://" + ip.toString() + "/";
 }
-
-// lastRun 缓存:调度器每分钟询问全部任务,避免反复打开 NVS 读 flash
-static uint32_t s_taskLastRunCache[MAX_CUSTOM_TASKS];
-static bool s_taskLastRunLoaded[MAX_CUSTOM_TASKS];
 
 uint32_t configTaskLastRun(int index) {
   if (index < 0 || index >= MAX_CUSTOM_TASKS) return 0;
@@ -232,11 +287,13 @@ uint32_t configTaskLastRun(int index) {
   return s_taskLastRunCache[index];
 }
 
-void configRecordTaskRun(int index, uint32_t epoch) {
-  if (index < 0 || index >= MAX_CUSTOM_TASKS) return;
-  preferences.begin("sms_config", false);
-  preferences.putUInt(("task" + String(index) + "last").c_str(), epoch);
+bool configRecordTaskRun(int index, uint32_t epoch) {
+  if (index < 0 || index >= MAX_CUSTOM_TASKS) return false;
+  bool stored = preferences.begin("sms_config", false);
+  if (stored) stored = preferences.putUInt(("task" + String(index) + "last").c_str(), epoch) != 0;
   preferences.end();
+  // Cache even when NVS is full, so the task still waits a full period in this boot.
   s_taskLastRunCache[index] = epoch;
   s_taskLastRunLoaded[index] = true;
+  return stored;
 }

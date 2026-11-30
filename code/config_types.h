@@ -85,6 +85,7 @@ struct Config {
   WifiNet wifiNets[WIFI_NETS_MAX];
   String brandTitle;      // 界面品牌主标题
   String brandSub;        // 界面品牌副标题
+  String notifyTemplate;  // 通知正文模板（纯文本，{sender} 等占位符），空=内置格式
   CustomTask tasks[MAX_CUSTOM_TASKS];
   uint8_t pollSeconds;      // 网页状态刷新间隔秒,默认5
   String apiToken;          // API 访问令牌,空=关闭

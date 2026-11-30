@@ -1,5 +1,5 @@
 #include "web_handlers.h"
-#include "web_html.h"
+#include "web_ui_gen.h"
 #include "config.h"
 #include "modem.h"
 #include "push.h"
@@ -7,6 +7,9 @@
 #include "esim_manager.h"
 #include "sim_manager.h"
 #include "sms_process.h"
+#include "esp_netif.h"
+#include "lwip/tcpip.h"
+#include "lwip/etharp.h"
 
 // ---- 日志环形缓冲区 ----
 String logBuffer[LOG_BUF_SIZE];
@@ -110,14 +113,60 @@ static bool requireModemRouteReady() {
   return false;
 }
 
+bool wifiApplyStableIp(int idx);
+
 // WiFi 扫描、凭据测试与运行期恢复均为非阻塞任务，避免在主循环中长时间
 // 停止短信 URC 和模组状态处理。短暂断线先交给 SDK 自动重连，超过宽限期
 // 后再逐个尝试已保存网络；全部失败则进入配置热点。
+//
+// 配置热点不是终点：家里断电后设备通常比路由器先启动，此时已保存的 WiFi
+// 暂时不可见。只要保存过 WiFi，热点期间就会周期性扫描，发现已保存网络后
+// 自动连接，成功后关闭热点，无需重新配网或手动重新上电。
 namespace {
 constexpr unsigned long WIFI_TEST_QUEUE_MS = 700;
 constexpr unsigned long WIFI_TEST_CONNECT_MS = 15000;
 constexpr unsigned long WIFI_RECOVERY_GRACE_MS = 120000;
 constexpr unsigned long WIFI_RECOVERY_ATTEMPT_MS = 12000;
+
+constexpr unsigned long WIFI_AP_RETRY_FIRST_MS = 10000;        // 进入热点后首次重试
+constexpr unsigned long WIFI_AP_RETRY_IDLE_MS = 30000;         // 未发现已保存网络时的扫描间隔
+constexpr unsigned long WIFI_AP_RETRY_IDLE_BUSY_MS = 60000;    // 有手机连着热点时放慢,减少打断
+constexpr unsigned long WIFI_AP_RETRY_BACKOFF_MS = 30000;      // 看得到网络但连不上时的首次退避
+constexpr unsigned long WIFI_AP_RETRY_BACKOFF_MAX_MS = 300000; // 退避上限 5 分钟
+constexpr unsigned long WIFI_AP_SCAN_TIMEOUT_MS = 12000;
+constexpr unsigned long WIFI_AP_CONNECT_MS = 20000;            // 含路由器刚启动时较慢的 DHCP
+constexpr unsigned long WIFI_AP_CLOSE_DELAY_MS = 2000;
+constexpr unsigned long WIFI_AP_CLOSE_DELAY_CLIENT_MS = 15000; // 让热点里的页面有机会显示新地址
+
+enum ApRetryStage {
+  AP_RETRY_WAITING,
+  AP_RETRY_SCANNING,
+  AP_RETRY_CONNECTING,
+  AP_RETRY_CLOSING
+};
+
+struct ApRetryCandidate {
+  int index = -1;
+  int32_t channel = 0;
+};
+
+struct ApRetryState {
+  ApRetryStage stage = AP_RETRY_WAITING;
+  unsigned long waitFrom = 0;
+  unsigned long waitMs = 0;
+  unsigned long stageAt = 0;
+  unsigned long backoffMs = WIFI_AP_RETRY_BACKOFF_MS;
+  uint32_t rounds = 0;
+  int tryingIndex = -1;
+  int connectedIndex = -1;
+  ApRetryCandidate candidates[WIFI_NETS_MAX];
+  int candidateCount = 0;
+  int candidatePos = 0;
+  unsigned long blindFrom = 0;    // 上一轮隐藏网络盲连全部失败的时间
+  unsigned long blindWaitMs = 0;  // 盲连冷却(只限制盲连,不拖慢扫描);0 = 不限制
+};
+
+ApRetryState apRetry;
 
 enum WifiTestStage {
   WIFI_TEST_IDLE,
@@ -246,7 +295,7 @@ void startNextWifiRecoveryAttempt() {
   }
   if (wifiRecoveryNextIndex >= WIFI_NETS_MAX) {
     wifiRecoveryActive = false;
-    logCaptureLn(String("所有已保存WiFi均无法连接，进入手动配网阶段"));
+    logCaptureLn(String("所有已保存WiFi暂时无法连接，开启配置热点并在后台继续重试"));
     wifiStartAp();
     return;
   }
@@ -255,18 +304,275 @@ void startNextWifiRecoveryAttempt() {
   WiFi.scanDelete();
   WiFi.mode(WIFI_STA);
   WiFi.disconnect(false, false);
+  // 切回过记忆 IP 后静态配置一直保留(模式不变时 begin 不会清除):带着它去连备用网络会
+  // “连上”却不在同一网段,或与该网络里的设备冲突。恢复期间统一先走 DHCP。
+  IPAddress zero(0, 0, 0, 0);
+  WiFi.config(zero, zero, zero, zero);
   WiFi.begin(net.ssid.c_str(), net.pass.c_str());
   wifiRecoveryAttemptAt = millis();
   logCaptureLn(String("WiFi保活尝试: ") + net.ssid);
 }
+
+// ---- 热点期间的后台重连 ----
+
+bool hasSavedWifi() {
+  for (int i = 0; i < WIFI_NETS_MAX; ++i) {
+    if (config.wifiNets[i].ssid.length()) return true;
+  }
+  return false;
+}
+
+// 热点 + STA 同时工作且 STA 已拿到地址
+bool apStaLinkUp() {
+  return WiFi.getMode() == WIFI_AP_STA && WiFi.status() == WL_CONNECTED &&
+         WiFi.localIP()[0] != 0;
+}
+
+unsigned long apRetryIdleInterval() {
+  return WiFi.softAPgetStationNum() > 0 ? WIFI_AP_RETRY_IDLE_BUSY_MS : WIFI_AP_RETRY_IDLE_MS;
+}
+
+void apRetrySchedule(unsigned long delayMs) {
+  apRetry.stage = AP_RETRY_WAITING;
+  apRetry.tryingIndex = -1;
+  apRetry.waitFrom = millis();
+  apRetry.waitMs = delayMs;
+}
+
+void apRetryReset(unsigned long firstDelayMs) {
+  apRetry = ApRetryState();
+  apRetrySchedule(firstDelayMs);
+}
+
+void apRetryStartScan() {
+  if (WiFi.getMode() != WIFI_AP_STA) WiFi.mode(WIFI_AP_STA);
+  WiFi.scanDelete();
+  // 异步扫描、包含隐藏网络(仅用于判断是否需要盲连),每信道 120ms,热点仅短暂离开信道
+  if (WiFi.scanNetworks(true, true, false, 120) == WIFI_SCAN_FAILED) {
+    apRetrySchedule(apRetryIdleInterval());
+    return;
+  }
+  apRetry.stage = AP_RETRY_SCANNING;
+  apRetry.stageAt = millis();
+  ++apRetry.rounds;
+}
+
+// 扫描结果 → 候选列表:按保存顺序(主用优先),同名取信号最强的信道。
+// 若附近存在隐藏网络,未出现在列表中的已保存网络也加入候选做一次盲连。
+void apRetryCollectCandidates(int count) {
+  apRetry.candidateCount = 0;
+  apRetry.candidatePos = 0;
+  bool hiddenSeen = false;
+  for (int k = 0; k < count; ++k) {
+    if (WiFi.SSID(k).length() == 0) {
+      hiddenSeen = true;
+      break;
+    }
+  }
+  for (int i = 0; i < WIFI_NETS_MAX; ++i) {
+    const String &ssid = config.wifiNets[i].ssid;
+    if (!ssid.length()) continue;
+    int best = -1;
+    for (int k = 0; k < count; ++k) {
+      if (WiFi.SSID(k) == ssid && (best < 0 || WiFi.RSSI(k) > WiFi.RSSI(best))) best = k;
+    }
+    // 盲连冷却期内只靠扫描发现,不再盲连
+    if (best < 0 && (!hiddenSeen || millis() - apRetry.blindFrom < apRetry.blindWaitMs)) continue;
+    ApRetryCandidate &c = apRetry.candidates[apRetry.candidateCount++];
+    c.index = i;
+    c.channel = best >= 0 ? WiFi.channel(best) : 0;
+  }
+}
+
+void apRetryConnectNext() {
+  while (apRetry.candidatePos < apRetry.candidateCount) {
+    const ApRetryCandidate &c = apRetry.candidates[apRetry.candidatePos++];
+    const WifiNet &net = config.wifiNets[c.index];
+    if (!net.ssid.length()) continue;
+    WiFi.disconnect(false, false);
+    // 只给信道提示、不锁 BSSID,Mesh/多 AP 环境下后续仍可漫游
+    WiFi.begin(net.ssid.c_str(), net.pass.c_str(), c.channel, nullptr);
+    apRetry.stage = AP_RETRY_CONNECTING;
+    apRetry.stageAt = millis();
+    apRetry.tryingIndex = c.index;
+    String line = String("热点模式后台重连: ") + net.ssid;
+    if (c.channel) {
+      line += " (信道 " + String(c.channel) + ")";
+    } else {
+      line += " (隐藏网络盲连)";
+    }
+    logCaptureLn(line);
+    return;
+  }
+  WiFi.disconnect(false, false);
+  bool sawSaved = false;
+  for (int k = 0; k < apRetry.candidateCount; ++k) {
+    if (apRetry.candidates[k].channel) sawSaved = true;
+  }
+  if (!sawSaved) {
+    // 本轮只有隐藏网络盲连:已保存网络并不在扫描结果里(路由器多半仍未上电)。
+    // 冷却只作用于盲连,扫描保持 30/60 秒常规间隔,路由器一恢复下一轮就能发现
+    apRetry.blindWaitMs = apRetry.blindWaitMs
+                              ? min(apRetry.blindWaitMs * 2, WIFI_AP_RETRY_BACKOFF_MAX_MS)
+                              : WIFI_AP_RETRY_BACKOFF_MS;
+    apRetry.blindFrom = millis();
+    logCaptureLn(String("隐藏网络盲连未成功，") + String(apRetry.blindWaitMs / 1000) +
+                 " 秒内只扫描不盲连");
+    apRetrySchedule(apRetryIdleInterval());
+    return;
+  }
+  unsigned long wait = apRetry.backoffMs;
+  apRetry.backoffMs = min(apRetry.backoffMs * 2, WIFI_AP_RETRY_BACKOFF_MAX_MS);
+  logCaptureLn(String("后台重连未成功，") + String(wait / 1000) + " 秒后再试");
+  apRetrySchedule(wait);
+}
+
+void wifiForgetTakenStableIp(int idx);
+
+void apRetryMarkConnected() {
+  apRetry.connectedIndex =
+      apRetry.tryingIndex >= 0 ? apRetry.tryingIndex : configuredWifiIndex(WiFi.SSID());
+  // 热点页面会显示设备最终停留的地址:趁热点还开着先查记忆 IP 是否已被占用
+  wifiForgetTakenStableIp(apRetry.connectedIndex);
+  apRetry.stage = AP_RETRY_CLOSING;
+  apRetry.stageAt = millis();
+  logCaptureLn(String("✅ 已自动重连WiFi: ") + WiFi.SSID() + " · " +
+               WiFi.localIP().toString() + "，配置热点即将关闭");
+}
+
+void apRetryCloseAp() {
+  int idx = apRetry.connectedIndex;
+  apRetryReset(WIFI_AP_RETRY_FIRST_MS);
+  WiFi.scanDelete();
+  // 关闭热点并切回纯 STA;已建立的 STA 连接保持不变
+  WiFi.softAPdisconnect(true);
+  WiFi.setAutoReconnect(true);
+  wifiDownSince = 0;
+  wifiRecoveryActive = false;
+  wifiRecoveryNextIndex = 0;
+  wifiRecoveryTryingIndex = -1;
+  logCaptureLn(String("配置热点已关闭，恢复正常联网: ") + WiFi.localIP().toString());
+  // 与开机流程一致:尽量切回记忆 IP,保证收藏的管理地址可用
+  if (idx >= 0) wifiApplyStableIp(idx);
+}
+
+void serviceApRetry() {
+  if (!hasSavedWifi()) return;  // 从未配网:保持纯配网热点
+  unsigned long now = millis();
+  switch (apRetry.stage) {
+    case AP_RETRY_WAITING:
+      if (apStaLinkUp()) {
+        apRetryMarkConnected();
+        return;
+      }
+      if (now - apRetry.waitFrom < apRetry.waitMs) return;
+      if (WiFi.scanComplete() == WIFI_SCAN_RUNNING) {
+        apRetrySchedule(3000);  // 网页端正在扫描,稍后再来
+        return;
+      }
+      apRetryStartScan();
+      return;
+    case AP_RETRY_SCANNING: {
+      int count = WiFi.scanComplete();
+      if (count == WIFI_SCAN_RUNNING) {
+        if (now - apRetry.stageAt >= WIFI_AP_SCAN_TIMEOUT_MS) {
+          WiFi.scanDelete();
+          apRetrySchedule(apRetryIdleInterval());
+        }
+        return;
+      }
+      if (count < 0) {
+        apRetrySchedule(apRetryIdleInterval());
+        return;
+      }
+      // 扫描结果保留,热点页面上的“附近网络”可直接复用
+      apRetryCollectCandidates(count);
+      if (!apRetry.candidateCount) {
+        apRetrySchedule(apRetryIdleInterval());
+        return;
+      }
+      apRetryConnectNext();
+      return;
+    }
+    case AP_RETRY_CONNECTING:
+      if (apStaLinkUp()) {
+        apRetryMarkConnected();
+        return;
+      }
+      if (now - apRetry.stageAt >= WIFI_AP_CONNECT_MS) {
+        if (apRetry.tryingIndex >= 0) {
+          logCaptureLn(String("后台重连超时: ") + config.wifiNets[apRetry.tryingIndex].ssid);
+        }
+        apRetryConnectNext();
+      }
+      return;
+    case AP_RETRY_CLOSING: {
+      if (!apStaLinkUp()) {
+        logCaptureLn(String("WiFi 刚连上又断开，继续保持热点并重试"));
+        apRetrySchedule(apRetryIdleInterval());
+        return;
+      }
+      unsigned long delayMs = WiFi.softAPgetStationNum() > 0 ? WIFI_AP_CLOSE_DELAY_CLIENT_MS
+                                                             : WIFI_AP_CLOSE_DELAY_MS;
+      if (now - apRetry.stageAt >= delayMs) apRetryCloseAp();
+      return;
+    }
+  }
+}
 }  // namespace
+
+String wifiApRetryJson() {
+  bool active = wifiModeHasAp() && hasSavedWifi();
+  const char *state = "off";
+  long nextInSec = 0;
+  String ssid;
+  if (active) {
+    switch (apRetry.stage) {
+      case AP_RETRY_WAITING: {
+        state = "waiting";
+        unsigned long elapsed = millis() - apRetry.waitFrom;
+        nextInSec = elapsed >= apRetry.waitMs ? 0 : (long)((apRetry.waitMs - elapsed + 999) / 1000);
+        break;
+      }
+      case AP_RETRY_SCANNING: state = "scanning"; break;
+      case AP_RETRY_CONNECTING: state = "connecting"; break;
+      case AP_RETRY_CLOSING: state = "connected"; break;
+    }
+    if (apRetry.stage == AP_RETRY_CLOSING) {
+      ssid = WiFi.SSID();
+    } else if (apRetry.tryingIndex >= 0) {
+      ssid = config.wifiNets[apRetry.tryingIndex].ssid;
+    }
+  }
+  // 关闭热点后 wifiApplyStableIp 会尽量切回记忆 IP；这里报告设备最终会停在的地址，
+  // 而不是刚从 DHCP 拿到、随后可能被替换的临时地址。
+  String ip;
+  if (active && apRetry.stage == AP_RETRY_CLOSING) {
+    ip = WiFi.localIP().toString();
+    int idx = apRetry.connectedIndex;
+    if (idx >= 0 && idx < WIFI_NETS_MAX) {
+      const WifiNet &net = config.wifiNets[idx];
+      if (net.ip.length() && net.gw == WiFi.gatewayIP().toString() &&
+          net.mask == WiFi.subnetMask().toString()) {
+        ip = net.ip;
+      }
+    }
+  }
+  String json;
+  json.reserve(160);
+  json = "{\"active\":" + String(active ? "true" : "false") + ",\"state\":\"" + state +
+         "\",\"ssid\":\"" + jsonEscape(ssid) + "\",\"nextInSec\":" + String(nextInSec) +
+         ",\"rounds\":" + String(apRetry.rounds) + ",\"ip\":\"" + ip + "\"}";
+  return json;
+}
 
 bool wifiProvisioningMode() {
   return wifiModeHasAp();
 }
 
 bool wifiStartScan(String &message) {
-  if (wifiTestJob.active || wifiRecoveryActive) {
+  if (wifiTestJob.active || wifiRecoveryActive ||
+      (wifiModeHasAp() && apRetry.stage == AP_RETRY_CONNECTING)) {
     message = "WiFi 正在连接或恢复，请稍后再扫描";
     return false;
   }
@@ -335,6 +641,9 @@ bool wifiStartConnectionTest(const String &ssidValue, const String &passValue, S
     return false;
   }
   wifi_mode_t mode = WiFi.getMode();
+  // 用户手动测试优先:暂停热点后台重连,测试结束后按常规间隔恢复
+  if (apRetry.stage == AP_RETRY_CONNECTING) WiFi.disconnect(false, false);
+  if (apRetry.stage != AP_RETRY_CLOSING) apRetrySchedule(WIFI_AP_RETRY_IDLE_MS);
   wifiTestJob = WifiTestJob();
   wifiTestJob.active = true;
   wifiTestJob.stage = WIFI_TEST_QUEUED;
@@ -382,16 +691,23 @@ void wifiMaintenanceLoop() {
   if (wifiModeHasAp()) {
     wifiDownSince = 0;
     wifiRecoveryActive = false;
+    // 旧逻辑在这里直接 return,热点成了死胡同:路由器恢复后设备也不会回连
+    serviceApRetry();
     return;
   }
   if (WiFi.status() == WL_CONNECTED) {
-    if (wifiRecoveryActive) {
-      logCaptureLn(String("WiFi保活恢复成功: ") + WiFi.SSID() + " · " + WiFi.localIP().toString());
+    bool recovered = wifiRecoveryActive;
+    String ssidNow = recovered ? WiFi.SSID() : String();
+    if (recovered) {
+      logCaptureLn(String("WiFi保活恢复成功: ") + ssidNow + " · " + WiFi.localIP().toString());
     }
     wifiDownSince = 0;
     wifiRecoveryActive = false;
     wifiRecoveryNextIndex = 0;
     wifiRecoveryTryingIndex = -1;
+    // 恢复走的是 DHCP:与开机流程一致,冲突检测通过后再切回该网络的记忆 IP。
+    // 驱动刚断开时 SSID 读回空串,不能拿它去匹配(会命中空槽位)
+    if (ssidNow.length()) wifiApplyStableIp(configuredWifiIndex(ssidNow));
     return;
   }
   if (!wifiDownSince) {
@@ -418,6 +734,7 @@ void wifiMaintenanceLoop() {
 // 依次尝试已配置的 WiFi 网络,成功返回 true(需在 HTTP 服务启动后调用)
 bool wifiApplyStableIp(int idx);
 bool wifiConnectAll() {
+  apRetryReset(WIFI_AP_RETRY_FIRST_MS);
   if (WiFi.getMode() != WIFI_STA) WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);
@@ -443,7 +760,84 @@ bool wifiConnectAll() {
   return false;
 }
 
+namespace {
+enum StableIpProbe { STABLE_IP_FREE, STABLE_IP_IN_USE, STABLE_IP_UNKNOWN };
+
+// 记忆 IP 冲突检测:用 STA 当前的 DHCP 地址对记忆 IP 发 ARP 请求(约 1 秒内最多 3 个)。
+// 停电后路由器可能已把这个地址分给别的设备,不检查就静态绑定会造成 IP 冲突。
+// 本 core 开启了 LWIP_TCPIP_CORE_LOCKING 与 LWIP_CHECK_THREAD_SAFETY:lwIP 调用都在核心锁内,
+// 等待应答时释放锁并 delay,tcpip 线程才能把应答写进 ARP 表。
+StableIpProbe wifiProbeStableIp(const IPAddress &ip, String &holderMac) {
+  esp_netif_t *sta = WiFi.STA.netif();
+  int index = sta ? esp_netif_get_netif_impl_index(sta) : -1;
+  if (index <= 0 || index > 255) return STABLE_IP_UNKNOWN;
+  ip4_addr_t target;
+  target.addr = static_cast<uint32_t>(ip);
+  uint8_t mac[6] = {0};
+  bool inUse = false;
+  uint8_t sent = 0;
+  unsigned long lastSentAt = 0;
+  const unsigned long start = millis();
+  for (;;) {
+    const unsigned long elapsed = millis() - start;
+    bool usable = false;
+    LOCK_TCPIP_CORE();
+    struct netif *nif = netif_get_by_index(static_cast<u8_t>(index));
+    if (nif && netif_is_up(nif) && netif_is_link_up(nif) &&
+        !ip4_addr_isany_val(*netif_ip4_addr(nif))) {
+      usable = true;
+      struct eth_addr *ethRet = nullptr;
+      const ip4_addr_t *ipRet = nullptr;
+      // 只有对方应答过(或 ARP 表里已有它)才会有稳定条目;排除本机 MAC(AP 代答本机的情况)
+      if (etharp_find_addr(nif, &target, &ethRet, &ipRet) >= 0 && ethRet &&
+          memcmp(ethRet->addr, nif->hwaddr, sizeof(mac)) != 0) {
+        memcpy(mac, ethRet->addr, sizeof(mac));
+        inUse = true;
+      } else if (sent < 3 && (sent == 0 || elapsed - lastSentAt >= 300)) {
+        if (etharp_request(nif, &target) == ERR_OK) {
+          ++sent;
+          lastSentAt = elapsed;
+        }
+      }
+    }
+    UNLOCK_TCPIP_CORE();
+    if (!usable) return STABLE_IP_UNKNOWN;
+    if (inUse) {
+      char buf[18];
+      snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2],
+               mac[3], mac[4], mac[5]);
+      holderMac = buf;
+      return STABLE_IP_IN_USE;
+    }
+    if (elapsed >= 1000) break;
+    delay(50);
+  }
+  return sent ? STABLE_IP_FREE : STABLE_IP_UNKNOWN;
+}
+
+// 热点后台重连刚连上(热点仍开着)时先做冲突检测:记忆 IP 已被占用就改记本次 DHCP 地址,
+// 热点页面(wifiApRetryJson)显示的就是最终地址;关热点后 wifiApplyStableIp 见地址一致直接返回。
+void wifiForgetTakenStableIp(int idx) {
+  if (idx < 0 || idx >= WIFI_NETS_MAX) return;
+  WifiNet &net = config.wifiNets[idx];
+  String curIp = WiFi.localIP().toString();
+  IPAddress bindIp;
+  if (net.ip.length() == 0 || net.ip == curIp || net.gw != WiFi.gatewayIP().toString() ||
+      net.mask != WiFi.subnetMask().toString() || !bindIp.fromString(net.ip)) {
+    return;
+  }
+  String holder;
+  if (wifiProbeStableIp(bindIp, holder) != STABLE_IP_IN_USE) return;
+  logCaptureLn(String("记忆 IP ") + net.ip + " 已被其他设备占用(" + holder + ")，保持 DHCP 地址: " + curIp);
+  net.ip = curIp;
+  net.dns = WiFi.dnsIP().toString();
+  saveConfig();
+  logCaptureLn(String("IP 记忆已更新: ") + curIp + "，收藏的管理地址请改用新地址");
+}
+}  // namespace
+
 // IP 记忆:同网络复用首次地址;网关或掩码变化时重学。
+// 切回前先做 ARP 冲突检测,地址已被别的设备占用时保持 DHCP 并改记本次 DHCP 地址。
 // 回切失败时回退 DHCP 重连,仍失败返回 false 视为连接失败。
 bool wifiApplyStableIp(int idx) {
   if (idx < 0 || idx >= WIFI_NETS_MAX) return true;
@@ -469,6 +863,25 @@ bool wifiApplyStableIp(int idx) {
     return true;
   }
   if (net.dns.length() == 0) bindDns = bindGw;
+  String holder;
+  StableIpProbe probe = wifiProbeStableIp(bindIp, holder);
+  if (probe == STABLE_IP_IN_USE) {
+    // 路由器已把该地址租给了别的设备;本机这次拿到的 DHCP 地址在路由器租约里属于本机,
+    // 以后也会继续分给本机,所以改记它。若保留旧地址,等占用者离线时切回去,对方回来续约就会冲突。
+    logCaptureLn(String("记忆 IP ") + net.ip + " 已被其他设备占用(" + holder + ")，保持 DHCP 地址: " + curIp);
+    net.ip = curIp;
+    net.gw = curGw;
+    net.mask = curMask;
+    net.dns = curDns;
+    saveConfig();
+    logCaptureLn(String("IP 记忆已更新: ") + curIp + "，收藏的管理地址请改用新地址");
+    return true;
+  }
+  if (probe != STABLE_IP_FREE) {
+    // 无法探测(接口未就绪/发送失败):本次不冒险静态绑定,记忆保持不变,下次连上时再试
+    logCaptureLn(String("无法确认记忆 IP 是否空闲，本次保持 DHCP 地址: ") + curIp);
+    return true;
+  }
   logCaptureLn(String("切回记忆 IP: ") + net.ip);
   WiFi.config(bindIp, bindGw, bindMask, bindDns);
   WiFi.reconnect();
@@ -490,13 +903,17 @@ bool wifiApplyStableIp(int idx) {
   return WiFi.status() == WL_CONNECTED;
 }
 
-// 无可用WiFi时开放配置热点,供首次配置使用
+// 无可用WiFi时开放配置热点。已保存过 WiFi 时热点只是临时兜底:
+// wifiMaintenanceLoop 会在后台持续重试,网络恢复后自动关闭热点。
 void wifiStartAp() {
   wifiRecoveryActive = false;
   wifiRecoveryNextIndex = 0;
   wifiRecoveryTryingIndex = -1;
   wifiDownSince = 0;
   WiFi.disconnect(false, false);
+  // 热点期间由后台重连状态机控制连接节奏;SDK 自动重连在找不到网络时
+  // 会持续全信道扫描,打断热点上正在配网的手机
+  WiFi.setAutoReconnect(false);
   WiFi.mode(WIFI_AP);
   bool ok = WiFi.softAP("sms-forwarder");
   if (ok) {
@@ -507,120 +924,101 @@ void wifiStartAp() {
       delay(1000);
       if (WiFi.softAP("sms-forwarder")) {
         logCaptureLn(String("配置热点重试成功 sms-forwarder，http://192.168.4.1"));
-        return;
+        break;
       }
     }
   }
+  apRetryReset(WIFI_AP_RETRY_FIRST_MS);
+  if (hasSavedWifi()) {
+    logCaptureLn(String("已保存的 WiFi 将在后台持续重试，恢复后自动连接并关闭热点，无需重新配网"));
+  }
 }
 
-// 处理配置页面请求
+namespace {
+const char WEB_UI_TYPE[] = "text/html; charset=utf-8";
+const char WEB_UI_PLAIN_TYPE[] = "text/plain; charset=utf-8";
+const char WEB_UI_PLAIN_NOTE[] =
+    "管理台页面以 gzip 压缩发送，请用手机或电脑的浏览器打开。\n"
+    "命令行查看：curl --compressed 或 wget --compression=auto；存活检测可用 GET /api/brand。\n";
+
+// Accept-Encoding 是否接受 gzip（RFC 9110 §12.5.3：不区分大小写，支持 q 值和 "*"）。
+// 头缺失视为接受：浏览器都支持 gzip，万一请求头没被采集，也不能让管理台整体打不开。
+// core 解析 GET 请求头时固定跳过冒号后 1 个字符，"Accept-Encoding:gzip" 会变成 "zip"，一并当作 gzip。
+bool clientAcceptsGzip(String value) {
+  value.toLowerCase();
+  value.trim();
+  if (!value.length()) return true;
+  int gzipQ = -1;  // -1 表示未出现，否则为 q×1000
+  int starQ = -1;
+  int start = 0;
+  while (start <= (int)value.length()) {
+    int comma = value.indexOf(',', start);
+    if (comma < 0) comma = value.length();
+    String item = value.substring(start, comma);
+    start = comma + 1;
+    int semi = item.indexOf(';');
+    String name = semi < 0 ? item : item.substring(0, semi);
+    name.trim();
+    int q = 1000;
+    if (semi >= 0) {
+      int qPos = item.indexOf("q=", semi);
+      if (qPos >= 0) {
+        // 先钳到 [0,1] 再转 int：q=inf / q=1e30 直接转 int 是未定义行为，NaN 比较恒为假会落到 0
+        float f = item.substring(qPos + 2).toFloat();
+        if (!(f > 0.0f)) q = 0;
+        else if (f >= 1.0f) q = 1000;
+        else {
+          q = (int)(f * 1000.0f + 0.5f);
+          if (q < 1) q = 1;  // 任何正的 q 都表示“可接受”，不能被四舍五入成 0
+        }
+      }
+    }
+    if (name == "gzip" || name == "x-gzip" || name == "zip") {
+      gzipQ = q;
+    } else if (name == "*") {
+      starQ = q;
+    }
+  }
+  if (gzipQ >= 0) return gzipQ > 0;
+  return starQ > 0;
+}
+
+// HEAD 只发头：Content-Length 与 GET 一致，不发正文。
+void sendRootResponse(int code, const char *type, const char *body, size_t len) {
+  if (server.method() == HTTP_HEAD) {
+    server.setContentLength(len);
+    server.send(code, type, "");
+    return;
+  }
+  // 必须带长度：gzip 数据里有 0x00，不带长度的 send_P 会按 strlen 截断
+  server.send_P(code, type, body, len);
+}
+}  // namespace
+
+// 管理页：tools/webui/build.py 从 web/ 生成的 gzip 字节数组（code/web_ui_gen.cpp）。
+// 以页面内容哈希作 ETag：浏览器每次打开只向设备确认一次，未变化时只回 304。
+// 数组位于映射 flash 的 .rodata，send_P 直接写 socket，不在堆上复制整页。
+// 同时注册在 GET 和 HEAD 上（HEAD 供 curl -I、wget --spider 一类探活使用）。
 void handleRoot() {
-  server.sendHeader("Cache-Control", "no-store");
   server.sendHeader("X-Content-Type-Options", "nosniff");
-  server.send_P(200, "text/html; charset=utf-8", htmlPage);
-  return;
-#if 0
-  if (!checkAuth()) return;
-
-  String html = String(htmlPage);
-  html.replace("%IP%", WiFi.localIP().toString());
-  html.replace("%WIFI_SSID%", String(WiFi.SSID()));
-  html.replace("%FREE_HEAP%", String(ESP.getFreeHeap() / 1024) + " KB");
-  long uptimeSec = millis() / 1000;
-  char uptimeBuf[16];
-  snprintf(uptimeBuf, sizeof(uptimeBuf), "%ld:%02ld:%02ld", uptimeSec / 3600, (uptimeSec % 3600) / 60, uptimeSec % 60);
-  html.replace("%UPTIME%", String(uptimeBuf));
-  html.replace("%WEB_USER%", config.webUser);
-  html.replace("%WEB_PASS%", config.webPass);
-  html.replace("%SMTP_SERVER%", config.smtpServer);
-  html.replace("%SMTP_PORT%", String(config.smtpPort));
-  html.replace("%SMTP_USER%", config.smtpUser);
-  html.replace("%SMTP_PASS%", config.smtpPass);
-  html.replace("%SMTP_SEND_TO%", config.smtpSendTo);
-  html.replace("%ADMIN_PHONE%", config.adminPhone);
-  html.replace("%NUMBER_BLACK_LIST%", config.numberBlackList);
-
-  // 概览页面的配置状态
-  bool emailOk = config.smtpServer.length() > 0 && config.smtpUser.length() > 0 &&
-                 config.smtpPass.length() > 0 && config.smtpSendTo.length() > 0;
-  html.replace("%SMTP_CHECK%", emailOk ? "已配置" : "未配置");
-  html.replace("%MODEM_CHECK%", modemReady ? "已就绪" : "未就绪");
-  int pushCount = 0;
-  for (int i = 0; i < MAX_PUSH_CHANNELS; i++) {
-    if (config.pushChannels[i].enabled) pushCount++;
+  server.sendHeader("Vary", "Accept-Encoding");
+  if (!clientAcceptsGzip(server.header("Accept-Encoding"))) {
+    // 明确不收 gzip 的客户端（wget 默认、ESP32 HTTPClient 等）：回 200 加一段说明，
+    // 不发二进制，也不让只看状态码的存活检测误报离线。
+    server.sendHeader("Cache-Control", "no-store");
+    sendRootResponse(200, WEB_UI_PLAIN_TYPE, WEB_UI_PLAIN_NOTE, sizeof(WEB_UI_PLAIN_NOTE) - 1);
+    return;
   }
-  html.replace("%PUSH_COUNT%", String(pushCount));
-
-  // 生成推送通道HTML
-  String channelsHtml = "";
-  for (int i = 0; i < MAX_PUSH_CHANNELS; i++) {
-    String idx = String(i);
-    String enabledClass = config.pushChannels[i].enabled ? " enabled" : "";
-    String checked = config.pushChannels[i].enabled ? " checked" : "";
-
-    channelsHtml += "<div class=\"push-channel" + enabledClass + "\" id=\"channel" + idx + "\">";
-    channelsHtml += "<div class=\"push-channel-header\">";
-    channelsHtml += "<input type=\"checkbox\" name=\"push" + idx + "en\" id=\"push" + idx + "en\" onchange=\"toggleChannel(" + idx + ")\"" + checked + ">";
-    channelsHtml += "<label for=\"push" + idx + "en\" class=\"label-inline\">启用推送通道 " + String(i + 1) + "</label>";
-    channelsHtml += "</div>";
-    channelsHtml += "<div class=\"push-channel-body\">";
-
-    // 通道名称
-    channelsHtml += "<div class=\"form-group\">";
-    channelsHtml += "<label>通道名称</label>";
-    channelsHtml += "<input type=\"text\" name=\"push" + idx + "name\" value=\"" + config.pushChannels[i].name + "\" placeholder=\"自定义名称\">";
-    channelsHtml += "</div>";
-
-    // 推送类型
-    channelsHtml += "<div class=\"form-group\">";
-    channelsHtml += "<label>推送方式</label>";
-    channelsHtml += "<select name=\"push" + idx + "type\" id=\"push" + idx + "type\" onchange=\"updateTypeHint(" + idx + ")\">";
-    channelsHtml += "<option value=\"1\"" + String(config.pushChannels[i].type == PUSH_TYPE_POST_JSON ? " selected" : "") + ">POST JSON（通用格式）</option>";
-    channelsHtml += "<option value=\"2\"" + String(config.pushChannels[i].type == PUSH_TYPE_BARK ? " selected" : "") + ">Bark（iOS推送）</option>";
-    channelsHtml += "<option value=\"3\"" + String(config.pushChannels[i].type == PUSH_TYPE_GET ? " selected" : "") + ">GET请求（参数在URL中）</option>";
-    channelsHtml += "<option value=\"4\"" + String(config.pushChannels[i].type == PUSH_TYPE_DINGTALK ? " selected" : "") + ">钉钉机器人</option>";
-    channelsHtml += "<option value=\"5\"" + String(config.pushChannels[i].type == PUSH_TYPE_PUSHPLUS ? " selected" : "") + ">PushPlus</option>";
-    channelsHtml += "<option value=\"6\"" + String(config.pushChannels[i].type == PUSH_TYPE_SERVERCHAN ? " selected" : "") + ">Server酱</option>";
-    channelsHtml += "<option value=\"7\"" + String(config.pushChannels[i].type == PUSH_TYPE_CUSTOM ? " selected" : "") + ">自定义模板</option>";
-    channelsHtml += "<option value=\"8\"" + String(config.pushChannels[i].type == PUSH_TYPE_FEISHU ? " selected" : "") + ">飞书机器人</option>";
-    channelsHtml += "<option value=\"9\"" + String(config.pushChannels[i].type == PUSH_TYPE_GOTIFY ? " selected" : "") + ">Gotify</option>";
-    channelsHtml += "<option value=\"10\"" + String(config.pushChannels[i].type == PUSH_TYPE_TELEGRAM ? " selected" : "") + ">Telegram Bot</option>";
-    channelsHtml += "</select>";
-    channelsHtml += "<div class=\"push-type-hint\" id=\"hint" + idx + "\"></div>";
-    channelsHtml += "</div>";
-
-    // URL
-    channelsHtml += "<div class=\"form-group\">";
-    channelsHtml += "<label>推送URL/Webhook</label>";
-    channelsHtml += "<input type=\"text\" name=\"push" + idx + "url\" value=\"" + config.pushChannels[i].url + "\" placeholder=\"http://your-server.com/api 或 webhook地址\">";
-    channelsHtml += "</div>";
-
-    // 额外参数区域（钉钉/PushPlus/Server酱等需要）
-    channelsHtml += "<div id=\"extra" + idx + "\" style=\"display:none;\">";
-    channelsHtml += "<div class=\"form-group\">";
-    channelsHtml += "<label id=\"key1label" + idx + "\">参数1</label>";
-    channelsHtml += "<input type=\"text\" name=\"push" + idx + "key1\" id=\"key1" + idx + "\" value=\"" + config.pushChannels[i].key1 + "\">";
-    channelsHtml += "</div>";
-    channelsHtml += "<div class=\"form-group\" id=\"key2group" + idx + "\">";
-    channelsHtml += "<label id=\"key2label" + idx + "\">参数2</label>";
-    channelsHtml += "<input type=\"text\" name=\"push" + idx + "key2\" id=\"key2" + idx + "\" value=\"" + config.pushChannels[i].key2 + "\">";
-    channelsHtml += "</div>";
-    channelsHtml += "</div>";
-
-    // 自定义模板区域
-    channelsHtml += "<div id=\"custom" + idx + "\" style=\"display:none;\">";
-    channelsHtml += "<div class=\"form-group\">";
-    channelsHtml += "<label>请求体模板（使用 {sender} {message} {timestamp} 占位符）</label>";
-    channelsHtml += "<textarea name=\"push" + idx + "body\" rows=\"4\" style=\"width:100%;font-family:monospace;\">" + config.pushChannels[i].customBody + "</textarea>";
-    channelsHtml += "</div>";
-    channelsHtml += "</div>";
-
-    channelsHtml += "</div></div>";
+  server.sendHeader("Cache-Control", "no-cache");  // 允许缓存，但每次都向设备确认
+  server.sendHeader("ETag", WEB_UI_ETAG);
+  if (server.header("If-None-Match").indexOf(WEB_UI_TAG) >= 0) {
+    // RFC 9110 §8.6：304 里的 Content-Length 只能等于 200 的实际长度，core 默认会写 0
+    server.setContentLength(WEB_UI_GZ_LEN);
+    server.send(304, WEB_UI_TYPE, "");
+    return;
   }
-  html.replace("%PUSH_CHANNELS%", channelsHtml);
-
-  server.send(200, "text/html", html);
-#endif
+  server.sendHeader("Content-Encoding", "gzip");
+  sendRootResponse(200, WEB_UI_TYPE, reinterpret_cast<PGM_P>(WEB_UI_GZ), WEB_UI_GZ_LEN);
 }
 
 
@@ -1346,7 +1744,34 @@ void handleWifi() {
   busy = true;
 
   String action = server.arg("action");
-  if (action == "restart") {
+  if (action == "restart" && wifiModeHasAp()) {
+    // 热点模式下不能走 wifiConnectAll()：它会先切成纯 STA 关掉热点，
+    // 路由器没恢复时，连着热点的手机要等几分钟热点才会重新出现。
+    if (!hasSavedWifi()) {
+      server.send(200, "application/json",
+                  "{\"success\":false,\"message\":\"还没有保存任何 WiFi，热点保持开启，请先在配网页添加\"}");
+    } else if (apRetry.stage == AP_RETRY_CLOSING) {
+      // 已经连上路由器、热点正在倒计时关闭：什么都不用做
+      server.send(200, "application/json",
+                  "{\"success\":true,\"message\":\"已连上路由器，热点会在几秒内自动关闭\"}");
+    } else {
+      // 退避清零：即使当前这一轮（扫描/连接中）失败，下一轮也只等最短间隔
+      apRetry.backoffMs = WIFI_AP_RETRY_BACKOFF_MS;
+      apRetry.blindWaitMs = 0;  // 手动重试同样解除隐藏网络盲连冷却
+      if (apRetry.stage == AP_RETRY_WAITING) apRetrySchedule(0);
+      const char *msg;
+      if (wifiTestJob.active) {
+        // 连接测试期间 wifiMaintenanceLoop 不跑重试，测试结束后才会开始
+        msg = "{\"success\":true,\"message\":\"正在进行连接测试，测试结束后立即重试已保存的 WiFi；热点保持开启\"}";
+      } else if (apRetry.stage == AP_RETRY_WAITING) {
+        msg = "{\"success\":true,\"message\":\"已立即在后台重试已保存的 WiFi，热点保持开启；连上后热点会自动关闭\"}";
+      } else {
+        msg = "{\"success\":true,\"message\":\"正在后台重试已保存的 WiFi，热点保持开启；连上后热点会自动关闭\"}";
+      }
+      logCaptureLn(String("网页端请求重启WiFi：热点保持开启，在后台重试已保存的 WiFi"));
+      server.send(200, "application/json", msg);
+    }
+  } else if (action == "restart") {
     logCaptureLn(String("网页端请求重启WiFi..."));
     server.send(200, "application/json", "{\"success\":true,\"message\":\"WiFi 正在重启，请等待约 15 秒后刷新页面\"}");
     if (wifiConnectAll()) {

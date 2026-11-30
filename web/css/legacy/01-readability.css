@@ -1,0 +1,4 @@
+/* Readability and full-width layout for desktop and ultrawide displays. */
+.brand small{color:#a1a1aa;font-size:11px}.nav-group{color:#8b8b96;font-size:10px}.nav-btn{color:#c4c4cc}.rail-device{color:#a1a1aa;font-size:11px}.rail-device strong{color:#e4e4e7;font-size:12px}
+.telemetry-item span,.status-cell span,.home-sim-fact dt,.sim-fact span,.operator-current-fact span{font-size:10px}.telemetry-item strong,.home-sim-fact dd,.sim-fact strong{font-size:13px}.badge{font-size:11px}.status-main p,.sim-main p{color:var(--muted)}
+.sms-label,.sms-time,.meta-box span,.profile-data span,.operator-name-copy small,.operator-list-head,.task-head-row{font-size:11px}.meta-box strong,.profile-data strong,.operator-current-fact strong,.operator-cell.mono,.operator-note{font-size:12px}.operator-name-copy strong{font-size:14px}

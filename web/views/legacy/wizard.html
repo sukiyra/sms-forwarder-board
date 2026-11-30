@@ -1,0 +1,10 @@
+<div id="wizardWrap" class="modal-wrap" hidden><div class="modal wifi-wizard">
+<h2 id="wizardTitle">欢迎使用短信转发器</h2>
+<p class="muted" id="wizardHint">首次使用请先选择并测试 WiFi，保存后设备将重启并连接新网络。</p>
+<div id="wizardRetry" class="wifi-retry" role="status" aria-live="polite" hidden><span class="dot"></span><span id="wizardRetryText"></span></div>
+<div class="wifi-discovery"><div class="wifi-discovery-head"><div><strong>选择附近 WiFi</strong><span>页面打开后会自动扫描</span></div><button id="wizardScanBtn" type="button" class="btn small">重新扫描</button></div><div id="wizardScanList" class="wifi-scan-list"><div class="wifi-scan-empty"><span class="spin"></span> 正在准备扫描…</div></div></div>
+<div id="wizardNetList" class="channel-list" style="margin:14px 0 8px"></div>
+<div class="btn-row" style="margin-bottom:14px"><button id="wizardAddNetBtn" type="button" class="btn icon-plus" title="添加备用 WiFi" aria-label="添加备用 WiFi"><svg class="ico"><use href="#i-plus"/></svg><span>添加备用网络</span></button><button id="wizardTestWifiBtn" type="button" class="btn primary">测试主用 WiFi</button></div><div id="wizardWifiTestState" class="wifi-test-status" data-state="idle">请先选择网络并输入密码，再执行连接测试。</div>
+<div class="form-grid"><label class="field"><span>修改管理密码（可选，至少 8 位）</span><input id="wizardPass" class="input" type="password" placeholder="留空则不修改"></label><label class="field"><span>确认新密码</span><input id="wizardPass2" class="input" type="password" placeholder="再输入一次"></label></div>
+<div class="btn-row" style="justify-content:flex-end"><button id="wizardSkipBtn" class="btn" type="button">稍后再说</button><button id="wizardSaveBtn" class="btn accent" type="button">保存并重启</button></div>
+</div></div>

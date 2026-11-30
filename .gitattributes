@@ -11,6 +11,17 @@
 fp-lib-table text eol=lf
 sym-lib-table text eol=lf
 
+# Web UI sources and generated firmware page (tools/webui/build.py).
+# Listed by extension so binary assets added to web/ later are not treated as text.
+web/**/*.html text eol=lf
+web/**/*.css text eol=lf
+web/**/*.js text eol=lf
+web/**/*.json text eol=lf
+web/**/*.svg text eol=lf
+tools/ui-preview/*.js text eol=lf
+code/web_ui_gen.* text eol=lf linguist-generated=true -diff
+tools/ui-preview/index.html text eol=lf linguist-generated=true -diff
+
 *.step binary
 *.wrl binary
 *.png binary

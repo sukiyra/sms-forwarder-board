@@ -1,0 +1,39 @@
+<section id="view-dashboard" class="view">
+<div class="dashboard-actions"><div><p class="eyebrow">设备总览</p><h2>连接、消息与设备健康</h2></div><div class="btn-row"><button class="btn small" data-go="esim" type="button">管理 SIM</button><button class="btn small" data-go="push" type="button">配置通知</button><button class="btn small accent" data-go="diagnostics" data-focus="toolPhone" type="button">发送短信</button></div></div>
+<p id="defaultPassNotice" class="home-sim-notice" role="status" style="margin:0 0 16px" hidden>仍在使用出厂默认管理密码：连入同一局域网或 sms-forwarder 配置热点的任何人都能登录本设备。请到“系统设置”修改管理密码（至少 8 位）。 <button class="btn small" data-go="settings" data-focus="webPass" type="button">立即修改</button></p>
+<div class="status-rail card">
+<div class="status-main"><p class="eyebrow">DEVICE HEARTBEAT</p><strong id="heroState">正在读取设备</strong><p id="heroNote">等待第一帧实时状态…</p></div>
+<div class="status-cell"><span>运营商</span><strong id="heroOperator">--</strong></div>
+<div class="status-cell"><span>信号</span><strong id="heroSignal">--</strong></div>
+<div class="status-cell"><span>最后更新</span><strong id="lastSeen">--</strong></div>
+</div>
+<div class="network-viz-grid" aria-label="无线信号可视化">
+<article class="card signal-panel cellular"><div class="signal-panel-copy"><div class="signal-panel-head"><span>蜂窝信号</span><span id="cellSignalBadge" class="badge">读取中</span></div><div class="signal-panel-value"><strong id="cellSignalValue">--</strong><small id="cellSignalMetric">RSRP</small></div><p id="cellSignalNote" class="signal-panel-note">等待模组信号数据</p></div><div id="cellSignalChart" class="signal-visual" data-level="0" role="img" aria-label="蜂窝信号未知"><i></i><i></i><i></i><i></i><i></i></div></article>
+<article class="card signal-panel wifi"><div class="signal-panel-copy"><div class="signal-panel-head"><span>Wi‑Fi 信号</span><span id="wifiSignalBadge" class="badge">读取中</span></div><div class="signal-panel-value"><strong id="wifiSignalValue">--</strong><small>RSSI</small></div><p id="wifiSignalNote" class="signal-panel-note">等待 Wi‑Fi 状态</p></div><div id="wifiSignalChart" class="signal-visual" data-level="0" role="img" aria-label="Wi-Fi 信号未知"><i></i><i></i><i></i><i></i><i></i></div></article>
+</div>
+<div class="metric-grid">
+<article class="card metric"><div class="metric-top"><span>蜂窝网络</span><svg class="ico"><use href="#i-radio"/></svg></div><div id="netValue" class="metric-value">--</div><div id="netNote" class="metric-note">等待状态</div></article>
+<article id="dashboardSimCard" class="card metric" data-state="unknown"><div class="metric-top"><span class="metric-top-copy"><span>当前 SIM</span><span id="dashboardSimBadge" class="badge warn">检测中</span></span><svg class="ico"><use href="#i-sim"/></svg></div><div id="simValue" class="metric-value">--</div><div id="simNote" class="metric-note">等待状态</div></article>
+<article class="card metric"><div class="metric-top"><span>短信记录</span><svg class="ico"><use href="#i-msg"/></svg></div><div id="smsValue" class="metric-value">--</div><div id="smsNote" class="metric-note">等待状态</div></article>
+<article class="card metric"><div class="metric-top"><span>通知通道</span><svg class="ico"><use href="#i-link"/></svg></div><div id="pushValue" class="metric-value">--</div><div id="pushNote" class="metric-note">等待状态</div></article>
+</div>
+<article class="card home-sim" aria-labelledby="homeSimHeading">
+<div class="home-sim-head"><div class="home-sim-title"><svg class="ico"><use href="#i-sim"/></svg><h3 id="homeSimHeading">SIM 卡信息</h3></div><div class="home-sim-actions"><span id="homeSimStatus" class="badge warn">读取中</span><button class="btn small" data-go="esim">管理 SIM</button></div></div>
+<dl class="home-sim-grid"><div class="home-sim-fact primary"><dt>SIM 卡内号码（未验证）</dt><dd id="homeSimPhone" title="AT+CNUM 只读取 SIM 内写入值，可能为空、过期或不是当前真实业务号码">读取中</dd></div><div class="home-sim-fact"><dt>卡类型</dt><dd id="homeSimType">识别中</dd></div><div class="home-sim-fact"><dt>ICCID</dt><dd id="homeSimIccid">读取中</dd></div><div class="home-sim-fact"><dt>归属 PLMN</dt><dd id="homeSimHomePlmn">读取中</dd></div><div class="home-sim-fact"><dt>当前运营商</dt><dd id="homeSimOperator">--</dd></div><div class="home-sim-fact"><dt>当前 PLMN</dt><dd id="homeSimPlmn">--</dd></div><div class="home-sim-fact"><dt>注册状态</dt><dd id="homeSimRoaming">--</dd></div><div class="home-sim-fact"><dt>网络制式</dt><dd id="homeSimAct">--</dd></div><div class="home-sim-fact"><dt>短信配置</dt><dd id="homeSmsService">检测中</dd></div></dl>
+<p id="homeSimNotice" class="home-sim-notice" hidden></p>
+</article>
+<article class="card health-card" aria-labelledby="healthHeading">
+<div class="health-head"><div><h3 id="healthHeading">设备健康与资源占用</h3><p id="healthSummary">正在读取内存、存储和重启状态…</p></div><span id="healthBadge" class="badge">读取中</span></div>
+<div class="health-grid">
+<div class="health-item"><div class="health-item-top"><span>堆内存占用</span><strong id="healthHeapValue">--</strong></div><div id="healthHeapTrack" class="health-track"><i id="healthHeapBar"></i></div><small id="healthHeapNote">等待数据</small></div>
+<div class="health-item"><div class="health-item-top"><span>历史最低余量</span><strong id="healthMinValue">--</strong></div><div id="healthMinTrack" class="health-track"><i id="healthMinBar"></i></div><small>自本次启动以来的最低值</small></div>
+<div class="health-item"><div class="health-item-top"><span>内存碎片</span><strong id="healthFragValue">--</strong></div><div id="healthFragTrack" class="health-track"><i id="healthFragBar"></i></div><small id="healthFragNote">最大连续块 --</small></div>
+<div class="health-item"><div class="health-item-top"><span>持久化存储</span><strong id="healthStoreValue">--</strong></div><div id="healthStoreTrack" class="health-track"><i id="healthStoreBar"></i></div><small id="healthStoreNote">短信记录固定保留 50 条</small></div>
+</div>
+<div class="health-foot"><span>运行时间 <strong id="healthUptime">--</strong></span><span>上次启动原因 <strong id="healthReset">--</strong></span><span>诊断原则 <strong>低内存不隐藏，异常立即标红</strong></span></div>
+</article>
+<div class="two-col">
+<article class="card card-pad"><div class="card-title"><h3>最近短信</h3><button class="btn small" data-go="sms">查看全部</button></div><div id="recentSms" class="list-clean"><div class="empty">暂无短信记录</div></div></article>
+<article class="card card-pad"><div class="card-title"><h3>设备快照</h3><span id="snapshotBadge" class="badge">读取中</span></div><dl class="snapshot"><dt>设备 IP</dt><dd id="snapIp">--</dd><dt>Wi‑Fi</dt><dd id="snapWifi">--</dd><dt>可用内存</dt><dd id="snapHeap">--</dd><dt>运行时间</dt><dd id="snapUptime">--</dd><dt>模组</dt><dd id="snapModem">ML307</dd></dl></article>
+</div>
+</section>

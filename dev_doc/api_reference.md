@@ -29,6 +29,7 @@
 | `push{i}k1` | String | 通道 i 参数1 |
 | `push{i}k2` | String | 通道 i 参数2 |
 | `push{i}body` | String | 通道 i 自定义模板 |
+| `notifyTpl` | String | `config.notifyTemplate` 自定义通知正文（为空时删除 key） |
 
 ---
 
@@ -148,7 +149,7 @@
 ## 模块: push.cpp — 推送与邮件
 
 ### `void sendEmailNotification(const char* subject, const char* body)`
-**前提检查**: SMTP 四个字段均非空，否则打印跳过日志。
+**前提检查**: SMTP 四个字段均非空，否则打印跳过日志（不计入推送结果）。配置完整时由 `sendEmailAttempt()` 执行下列步骤，结果记入 `/api/status` 的 `push` 字段。
 
 **实现**:
 1. 创建 `smtp.connect(server, port, callback)`
@@ -172,7 +173,7 @@
 ---
 
 ### `void sendToChannel(const PushChannel& channel, const char* sender, const char* message, const char* timestamp)`
-**核心推送函数**。根据 `channel.type` 分发到 10 种推送方式之一。每个 case 构建对应的 HTTP 请求（URL/Header/Body），使用 `HTTPClient` 发送，打印响应码和内容。
+**核心推送函数**。根据 `channel.type` 分发到 10 种推送方式之一。每个 case 构建对应的 HTTP 请求（URL/Header/Body），使用 `HTTPClient` 发送，打印响应码和内容。实际请求在 `sendToChannelAttempt()` 中执行，`sendToChannel()` 在外层记录结果，供 `/api/status` 的 `push` 字段使用。
 
 **签名相关**:
 - 钉钉: `HMAC-SHA256(timestamp+"\n"+secret)` → Base64 → URLEncode → 追加到 URL
@@ -345,13 +346,99 @@ WAIT_PDU 状态读取 PDU hex 数据 → `pdu.decodePDU()` 解析 → 根据 `co
 `partitionLayoutCompatible` 用备用应用分区的实际容量识别旧分区表。该值为
 `false` 时，OTA 只能更新应用，不能创建 LittleFS，必须使用 USB 完整烧录分区表。
 
+**推送健康字段**:
+
+```json
+{
+  "push": {
+    "enabled": 2,
+    "lastOk": false,
+    "lastAgoSec": 42,
+    "failCount": 3,
+    "lastHttpCode": 403,
+    "lastTarget": "channel",
+    "lastChannel": 1
+  }
+}
+```
+
+`enabled` 始终存在。其余字段在本次启动后第一次真实推送（任一 HTTP 通道或邮件，
+包括 SMTP 已配置时的启动通知邮件、管理员命令回执邮件和 `POST /api/push/test`）之前不输出，
+此时 `/api/status` 与旧版逐字节相同。
+`lastOk` 是最近一次尝试的结果；`lastAgoSec` 为距该次尝试的秒数；`failCount`
+为本次启动以来失败的累计次数（重启清零）；`lastHttpCode` 大于 0 为 HTTP 状态码，
+小于 0 为 HTTPClient 错误码（如 -1 连接失败、-11 读超时），0 表示没有 HTTP
+响应（邮件或本地校验失败）；`lastTarget` 为 `channel` 或 `email`；`lastChannel`
+为通道下标（从 0 开始），邮件为 -1。未启用的通道、未配置完整的邮件不计入；
+Wi-Fi 未连接时跳过的 HTTP 通道转发（`sendSMSToServer()`）也不计入。
+
 ## 模块: web_handlers.cpp — HTTP 处理
 
 ### `GET /api/push/preview`
 
 需要管理员会话或 API 令牌。使用缓存的 SIM 与设备状态构建样例，返回
-`{"ok":true,"sample":true,"title":"...","text":"..."}`，不会发送通知或执行 AT 指令。
-发送方与正文使用样例值，其余字段与真实通知使用同一个 `NotificationContext` 格式化。
+`{"ok":true,"sample":true,"custom":false,"template":"","title":"...","text":"...","defaultText":"...","maxTemplateBytes":1024,"maxRenderedBytes":4096,"vars":{...}}`，
+不会发送通知或执行 AT 指令。发送方与正文使用样例值，`timestamp` 为当前时间的
+ISO 8601 UTC 形式（与真实短信相同；时间未同步时为空），其余字段与真实通知使用同一个
+`NotificationContext` 格式化。
+
+- `template`：当前保存的通知正文格式（空字符串表示内置格式），编辑器以此作为基准判断是否有未保存修改。
+- `text`：按当前保存的通知格式渲染的正文（未设置自定义格式时与 `defaultText` 相同）。
+- `custom`：是否已保存自定义格式。
+- `defaultText`：内置格式正文。
+- `maxTemplateBytes` / `maxRenderedBytes`：模板与渲染结果的字节上限（`kMaxTextTemplateBytes` / `kMaxRenderedTextBytes`）。
+- `vars`：`pushprotocol::templateFields` 的全部变量（`event`、`sender`、`message`、`timestamp`、
+  `display_time`、`receiver`、`sim_info`、`profile`、`sim_type`、`carrier_info`、`carrier`、`plmn`、
+  `iccid_tail`、`device_info`、`device`、`device_id`、`model`、`receive_status`、`notification`）
+  的样例值，供页面在保存前本地预览（与 `pushprotocol::renderTextTemplate` 同一规则）。
+
+### 自定义通知正文（`notifyTemplate`）
+
+`GET /api/config` 返回 `notifyTemplate`（空字符串表示内置格式）。`POST /api/config` 携带
+`notifyTemplate` 时：去掉 `\r`，只含 ASCII 空白（` \t\n\v\f\r`）视为空；超过 1024 字节返回
+`400 {"ok":false,"error":"template_too_long"}`，且不修改任何配置。保存在 NVS key
+`notifyTpl`，为空时删除该 key。
+
+`saveConfig()` 检查每次 NVS 写入；任一写入失败（通常是 NVS 分区已满）时
+`POST /api/config` 返回 `500 {"ok":false,"error":"storage_full","message":"...","reauth":...}`。
+此时处理函数调用 `loadConfig()` 把全部配置从 NVS 重新读回 RAM，使运行中的配置与重启后一致
+（写入不是原子的：失败前已写入的键和已删除的键生效，其余保持旧值）。`reauth` 按 NVS 中实际保存的
+账号密码与请求前比较得出；为 `true` 时所有会话已失效。账号和密码可能只存下其中一个，`message`
+会写明现在该用哪组账号密码登录（例如“账号已更新但新密码未保存，请用新账号和原密码登录”），
+页面在登录框中原样显示。
+
+`POST /api/wifi` 只写 WiFi 列表（`saveWifiConfig()`），其他设置的写入失败不会影响它。写入失败时
+同样回读并返回 `500 storage_full`（“WiFi 列表可能只保存了一部分”）且不重启，页面随即重新读取
+配置，显示设备上实际保存的列表。`clearAll` 只删除键，只有 NVS 无法打开时才失败，此时返回
+`500 storage_error` 且什么都没有改变。
+
+旧版固件的单网络键（`webWifiSsid` / `webWifiPass`）、单推送地址（`httpUrl` / `barkMode`）和按小时的
+任务间隔（`task{i}interval`）在 `loadConfig()` 时迁移到新结构；新结构成功写入后这些旧键会被删除，
+避免清空 WiFi 或删除通道 1 后旧值在下次加载时又被迁移回来。
+
+`brandSub` 为空时显式保存空字符串（不会在重启后变回默认副标题）；`brandTitle`、任务名、通道名
+为空时直接使用默认值（`SMS FWD`、`任务N`、`通道N`），与重启后读到的一致。
+
+作为数据使用的字段超出字节上限时整体拒绝，不再静默截断（截断会留下残缺的 URL 或 JSON）：
+返回 `400 {"ok":false,"error":"input_too_long","field":"push0body","message":"推送通道 1 的自定义请求体超过 768 字节，请缩短后重试"}`，
+且不修改任何配置。上限（UTF-8 字节）：`webUser` 64、`webPass` 128、`adminPhone` 32、
+`numberBlackList` 512、`apiToken` 64、`smtpServer` / `smtpUser` / `smtpSendTo` 128、`smtpPass` 192、
+`task{i}param` 256、`task{i}hdrs` 384、`task{i}tbody` 512、`push{i}url` 512、`push{i}k1` / `k2` 256、
+`push{i}body` 768。只用于显示的名称（`brandTitle` 24、`brandSub` 40、`task{i}name` 24、
+`push{i}name` 48）仍按 UTF-8 字符边界截断。网页在提交前按字节检查同样的上限。
+
+渲染规则（`renderTextTemplate`）：逐行替换已知变量；一行含至少一个已知变量且这些变量全为空时整行省略；
+未知 `{xxx}` 原样保留；变量值中的 `{...}` 不再替换；最终输出超过 4096 字节（`kMaxRenderedTextBytes`）
+或只含 ASCII 空白时回退内置格式。标题不变。Bark、Telegram、钉钉、飞书、企业微信、PushPlus、
+Server酱、Gotify 与邮件使用这段正文。企业微信单条上限 2048 字节：自定义格式生效时整段正文按
+字节拆分，多段时加 `分段 i/n` 前缀（接收信息只在模板写到的位置出现）；内置格式或自定义格式回退时，
+每段都带完整接收信息再接 `分段 i/n` 与该段正文。
+标准 POST JSON 与 GET 通道仍发送独立字段，不使用这段正文。
+自定义 JSON 模板（`push{i}body`）不受影响，可用 `{notification}` 引用最终正文；在通知正文格式内，
+`{notification}` 为内置格式全文（不会递归引用自身）。`{sim_info}`、`{carrier_info}`、`{device_info}`
+与内置格式的“接收卡 / 运营商 / 设备”行使用同一组拼接函数，因此发送方、卡内号码、时间与短信正文
+都非空时，编辑器的起始模板与内置格式逐字一致（内置格式缺值时写“SIM 未提供”“时间未知”等占位，
+起始模板则省略该行；正文为空时起始模板末尾少一个换行）。
 
 ### 通知 Webhook 的接收信息
 
@@ -409,30 +496,12 @@ logCaptureLn(String(phoneNumber));
 ---
 
 ### `bool checkAuth()`
-HTTP Basic Authentication，账号密码来自 `config.webUser` / `config.webPass`。
+直接调用 `authRequire()`：请求头 `Authorization: Bearer <令牌>` 须为 `/api/login` 签发的会话令牌（32 位十六进制，绑定登录时的客户端 IP，空闲 30 分钟或累计 8 小时失效），或长度不少于 16 的 `config.apiToken`；否则返回 401 `{"ok":false,"error":"unauthorized"}`。
 
 ---
 
 ### `void handleRoot()`
-返回 SPA 主页 HTML。通过 `html.replace("%KEY%", value)` 替换模板占位符，动态生成 5 个推送通道的表单。页面包含 10 个可切换面板（系统概览/账号管理/邮件通知/推送通道/管理员黑名单/发送短信/模组诊断/网络测试/模组控制/AT终端/系统日志），通过侧边栏 JS 切换显示。
-
-**模板占位符**:
-
-| 占位符 | 数据来源 |
-|---|---|
-| `%IP%` | `WiFi.localIP().toString()` |
-| `%WEB_USER%` / `%WEB_PASS%` | `config.webUser` / `config.webPass` |
-| `%SMTP_SERVER%` ~ `%SMTP_SEND_TO%` | `config.smtp*` |
-| `%ADMIN_PHONE%` | `config.adminPhone` |
-| `%NUMBER_BLACK_LIST%` | `config.numberBlackList` |
-| `%SMTP_CHECK%` | 邮件配置是否完整 |
-| `%PUSH_COUNT%` | 已启用的有效推送通道数 |
-| `%PUSH_CHANNELS%` | 循环生成 5 个通道的 HTML 表单 |
-
----
-
-### `void handleToolsPage()`
-兼容旧链接，直接委托给 `handleRoot()` 返回同一 SPA 页面。
+返回 SPA 管理页：发送 `tools/webui/build.py` 从 `web/` 生成的静态 gzip 数组（`code/web_ui_gen.cpp`），带 `ETag`，未变化时回 `304`。运行时不做任何模板替换，页面里不含设备数据，所有数据由页面经 `/api/*` 登录后读取，因此无需鉴权。`/`、`/tools`、`/sms` 的 GET 与 HEAD 都由它处理。细节见 [module_details.md](module_details.md) 的「web/ 与 web_ui_gen.h / web_ui_gen.cpp — 管理页」。
 
 ---
 

@@ -17,6 +17,11 @@ int main() {
   assert(otapolicy::compareVersions("v1.5.0", "sukiyra-1.5.0") == 0);
   assert(otapolicy::compareVersions("v1.4.9", "sukiyra-1.5.0") == -1);
   assert(otapolicy::compareVersions("broken", "sukiyra-1.5.0") == -2);
+  // Release 1.7.0: the tag must be newer than the shipped 1.6.6 firmware, the reverse must be a downgrade,
+  // and suffixed tags stay unparseable (release.yml rejects them before they ship).
+  assert(otapolicy::compareVersions("v1.7.0", "sukiyra-1.6.6") == 1);
+  assert(otapolicy::compareVersions("v1.6.6", "sukiyra-1.7.0") == -1);
+  assert(!otapolicy::parseVersion("v1.7.0-rc1", parts));
 
   std::string digest = "sha256:" + std::string(64, 'a');
   assert(otapolicy::validSha256Digest(digest.c_str()));

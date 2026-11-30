@@ -1,0 +1,22 @@
+<main id="loginView" class="login">
+<section class="login-scene" aria-hidden="true">
+<div class="brand"><span class="brand-mark" data-brand-mark>SF</span><div><strong data-brand-title>SMS FWD</strong><small data-brand-sub>愿你天黑有灯,下雨有伞</small></div></div>
+<div class="radio-art"><i class="wave w1"></i><i class="wave w2"></i><i class="wave w3"></i><i class="mast"></i></div>
+<div class="scene-copy"><p class="eyebrow">ESP32 · ML307</p><h1>每一条短信，<br>都有迹可循。</h1><p>本地通信值守、实时收件、推送监控与 SIM 功能切换。</p></div>
+<p class="muted" style="position:absolute;bottom:14px;right:18px;font-size:11px;margin:0">By <a href="{{AUTHOR_URL}}" target="_blank" rel="noopener" style="color:inherit">{{AUTHOR_NAME}}</a></p>
+</section>
+<section class="login-panel">
+<div class="login-box">
+<div class="brand"><span class="brand-mark" data-brand-mark>SF</span><div><strong data-brand-title>SMS FWD</strong><small class="muted" data-brand-sub>愿你天黑有灯,下雨有伞</small></div></div>
+<h2>设备登录</h2><p class="muted">使用管理员凭据进入本地控制台。</p>
+<div class="login-device"><span id="loginDot" class="dot"></span><span id="deviceAddress">正在定位设备…</span></div>
+<div id="loginProbe" class="probe"><i class="spin"></i><span>正在确认会话…</span></div>
+<form id="loginForm" hidden autocomplete="on">
+<label class="field"><span>管理员账号</span><input id="loginUser" class="input" name="username" autocomplete="username" required></label>
+<label class="field"><span>密码</span><span class="password-wrap"><input id="loginPass" class="input" type="password" name="password" autocomplete="current-password" required><button id="revealPass" class="reveal" type="button" aria-label="显示密码">显示</button></span></label>
+<div id="loginError" class="error" role="alert"></div>
+<button id="loginBtn" class="btn accent login-submit" type="submit">登录值守台</button>
+</form>
+</div>
+</section>
+</main>

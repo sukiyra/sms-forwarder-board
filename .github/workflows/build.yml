@@ -6,6 +6,10 @@ on:
       - main
     paths:
       - 'code/**'
+      - 'web/**'
+      - 'tools/webui/**'
+      - 'tools/ui-preview/**'
+      - '.gitattributes'
       - 'factory/**'
       - 'tests/**'
       - '.github/workflows/build.yml'
@@ -80,18 +84,14 @@ jobs:
           -o /tmp/health_policy_test
         /tmp/health_policy_test
 
-    - name: Validate embedded UI JavaScript
+    - name: Validate web UI
       run: |
-        python - <<'PY'
-        import re
-        from pathlib import Path
-        source = Path('code/web_html.cpp').read_text(encoding='utf-8')
-        match = re.search(r'<script>(.*?)</script>', source, re.S)
-        if not match:
-            raise SystemExit('embedded script not found')
-        Path('/tmp/web-ui.js').write_text(match.group(1), encoding='utf-8')
-        PY
-        node --check /tmp/web-ui.js
+        # Generated code/web_ui_gen.* must match web/ (raw-page hash, decompressed bytes, offline lint, size budget)
+        python tools/webui/build.py --check
+        python tools/webui/build.py --out /tmp/webui
+        node --check /tmp/webui/app.js
+        # Syntax baseline is ES2017 (old iOS Safari / Android WebView / WeChat): reject anything newer
+        npx --yes acorn@8.14.0 --ecma2017 --silent /tmp/webui/app.js
 
     - name: Compile firmware
       run: |
@@ -118,6 +118,10 @@ jobs:
       uses: actions/setup-python@v6
       with:
         python-version: '3.13'
+
+    - name: Validate web UI on a Windows checkout
+      shell: pwsh
+      run: python tools/webui/build.py --check
 
     - name: Setup Arduino CLI
       uses: arduino/setup-arduino-cli@v2

@@ -33,6 +33,7 @@ std::string escapeJson(const std::string& text) {
 std::string encodeUrl(const std::string& text) {
   static const char hex[] = "0123456789ABCDEF";
   std::string result;
+  result.reserve(text.size() * 3);  // One allocation instead of repeated growth on a small heap.
   for (unsigned char c : text) {
     if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
         (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
@@ -163,40 +164,157 @@ bool isWecomWebhook(const std::string& url) {
          url.find_first_of(" \r\n\t#") == std::string::npos;
 }
 
+namespace {
+void appendJoined(std::string& out, const std::string& part, const char* separator) {
+  if (part.empty()) return;
+  if (!out.empty()) out += separator;
+  out += part;
+}
+
+const char* eventLabel(const NotificationContext& context) {
+  return context.test ? "测试通知" : "收到新短信";
+}
+}  // namespace
+
+std::string simInfoLabel(const NotificationContext& context) {
+  std::string label;
+  appendJoined(label, context.profile, " · ");
+  appendJoined(label, context.simType, " · ");
+  return label;
+}
+
+std::string carrierInfoLabel(const NotificationContext& context) {
+  std::string label = context.carrier;
+  if (!context.plmn.empty()) appendJoined(label, "[" + context.plmn + "]", " ");
+  return label;
+}
+
+std::string deviceInfoLabel(const NotificationContext& context) {
+  std::string label;
+  appendJoined(label, context.device, " · ");
+  appendJoined(label, context.model, " · ");
+  appendJoined(label, context.deviceId, " · ");
+  return label;
+}
+
 std::string notificationHeading(const std::string& sender,
                                 const std::string& timestamp,
                                 const NotificationContext& context) {
-  std::string heading = context.test ? "短信转发 · 测试通知\n" : "短信转发 · 收到新短信\n";
+  std::string heading = std::string("短信转发 · ") + eventLabel(context) + "\n";
   heading += "发送者：" + (sender.empty() ? std::string("未知发送方") : sender) + "\n";
   heading += "接收号码：" + (context.receiver.empty() ? std::string("SIM 未提供")
                                                           : context.receiver + "（卡内号码，未验证）") + "\n";
-  if (!context.profile.empty() || !context.simType.empty()) {
-    heading += "接收卡：" + context.profile;
-    if (!context.profile.empty() && !context.simType.empty()) heading += " · ";
-    heading += context.simType + "\n";
-  }
-  if (!context.carrier.empty() || !context.plmn.empty()) {
-    heading += "运营商：" + context.carrier;
-    if (!context.plmn.empty()) heading += " [" + context.plmn + "]";
-    heading += "\n";
-  }
+  const std::string simInfo = simInfoLabel(context);
+  if (!simInfo.empty()) heading += "接收卡：" + simInfo + "\n";
+  const std::string carrierInfo = carrierInfoLabel(context);
+  if (!carrierInfo.empty()) heading += "运营商：" + carrierInfo + "\n";
   if (!context.iccidTail.empty()) heading += "ICCID：尾号 " + context.iccidTail + "\n";
-  if (!context.device.empty() || !context.model.empty() || !context.deviceId.empty()) {
-    heading += "设备：" + context.device;
-    if (!context.model.empty()) heading += " · " + context.model;
-    if (!context.deviceId.empty()) heading += " · " + context.deviceId;
-    heading += "\n";
-  }
+  const std::string deviceInfo = deviceInfoLabel(context);
+  if (!deviceInfo.empty()) heading += "设备：" + deviceInfo + "\n";
   const std::string displayTime = displayTimestampChina(timestamp);
   heading += "时间：" + (displayTime.empty() ? std::string("时间未知") : displayTime) + "\n";
   if (!context.complete) heading += "接收状态：分段不完整，请核对正文\n";
   return heading;
 }
 
+std::string notificationDefaultText(const std::string& sender, const std::string& message,
+                                    const std::string& timestamp,
+                                    const NotificationContext& context) {
+  return notificationHeading(sender, timestamp, context) + "\n内容：\n" + message;
+}
+
+std::vector<TemplateField> templateFields(const std::string& sender, const std::string& message,
+                                          const std::string& timestamp,
+                                          const NotificationContext& context,
+                                          const std::string& notification) {
+  return {
+      {"event", eventLabel(context)}, {"sender", sender}, {"message", message},
+      {"timestamp", timestamp}, {"display_time", displayTimestampChina(timestamp)},
+      {"receiver", context.receiver}, {"sim_info", simInfoLabel(context)},
+      {"profile", context.profile}, {"sim_type", context.simType},
+      {"carrier_info", carrierInfoLabel(context)}, {"carrier", context.carrier},
+      {"plmn", context.plmn}, {"iccid_tail", context.iccidTail},
+      {"device_info", deviceInfoLabel(context)}, {"device", context.device},
+      {"device_id", context.deviceId}, {"model", context.model},
+      {"receive_status", context.complete ? std::string() : std::string("分段不完整，请核对正文")},
+      {"notification", notification}};
+}
+
+namespace {
+// Matches "{name}" at tpl[i], staying inside [i, end).
+const TemplateField* matchField(const std::vector<TemplateField>& fields, const std::string& tpl,
+                                size_t i, size_t end) {
+  if (tpl[i] != '{') return nullptr;
+  for (const auto& field : fields) {
+    const size_t len = std::char_traits<char>::length(field.first);
+    if (i + len + 2 <= end && tpl[i + len + 1] == '}' && tpl.compare(i + 1, len, field.first) == 0) {
+      return &field;
+    }
+  }
+  return nullptr;
+}
+}  // namespace
+
+bool renderTextTemplate(const std::string& tpl, const std::string& sender,
+                        const std::string& message, const std::string& timestamp,
+                        const NotificationContext& context, std::string& out) {
+  // {notification} is the built-in format, never the template itself (no recursion).
+  const bool wantsDefault = tpl.find("{notification}") != std::string::npos;
+  const auto fields = templateFields(
+      sender, message, timestamp, context,
+      wantsDefault ? notificationDefaultText(sender, message, timestamp, context) : std::string());
+  out.clear();
+  bool firstLine = true;
+  size_t lineStart = 0;
+  while (true) {
+    size_t lineEnd = tpl.find('\n', lineStart);
+    const bool lastLine = lineEnd == std::string::npos;
+    if (lastLine) lineEnd = tpl.size();
+    // Scan the template only; placeholder-looking SMS text stays literal.
+    std::string line;
+    bool hasField = false, hasValue = false;
+    for (size_t i = lineStart; i < lineEnd;) {
+      const TemplateField* field = matchField(fields, tpl, i, lineEnd);
+      if (!field) {
+        line += tpl[i++];  // Literal text is bounded by the stored template size.
+        continue;
+      }
+      hasField = true;
+      i += std::char_traits<char>::length(field->first) + 2;
+      if (field->second.empty()) continue;
+      hasValue = true;
+      // This line will be kept, so the result already exceeds the cap.
+      if (out.size() + line.size() + field->second.size() > kMaxRenderedTextBytes) return false;
+      line += field->second;
+    }
+    // A line whose placeholders are all empty (e.g. no SIM number) is omitted.
+    if (!hasField || hasValue) {
+      if (out.size() + (firstLine ? 0 : 1) + line.size() > kMaxRenderedTextBytes) return false;
+      if (!firstLine) out += '\n';
+      out += line;
+      firstLine = false;
+    }
+    if (lastLine) break;
+    lineStart = lineEnd + 1;
+  }
+  return true;
+}
+
+bool hasVisibleText(const std::string& text) {
+  return text.find_first_not_of(" \t\n\v\f\r") != std::string::npos;
+}
+
 std::string notificationText(const std::string& sender, const std::string& message,
                              const std::string& timestamp,
                              const NotificationContext& context) {
-  return notificationHeading(sender, timestamp, context) + "\n内容：\n" + message;
+  if (!context.textTemplate.empty()) {
+    std::string rendered;
+    if (renderTextTemplate(context.textTemplate, sender, message, timestamp, context, rendered) &&
+        hasVisibleText(rendered)) {
+      return rendered;
+    }
+  }
+  return notificationDefaultText(sender, message, timestamp, context);
 }
 
 std::string notificationTitle(const std::string& sender,
@@ -242,36 +360,21 @@ std::string renderJsonTemplate(const std::string& body, const std::string& sende
                                const std::string& timestamp,
                                const NotificationContext& context) {
   // Scan the original template only; placeholder-looking SMS text remains literal.
-  const std::pair<const char*, std::string> fields[] = {
-      {"sender", sender}, {"message", message}, {"timestamp", timestamp},
-      {"receiver", context.receiver}, {"profile", context.profile},
-      {"sim_type", context.simType}, {"carrier", context.carrier},
-      {"plmn", context.plmn}, {"iccid_tail", context.iccidTail},
-      {"device", context.device}, {"device_id", context.deviceId},
-      {"model", context.model}, {"display_time", displayTimestampChina(timestamp)},
-      {"notification", notificationText(sender, message, timestamp, context)}};
+  const auto fields = templateFields(sender, message, timestamp, context,
+                                     notificationText(sender, message, timestamp, context));
   constexpr size_t maxExpandedBytes = 16 * 1024;
   std::string result;
   result.reserve(std::min(body.size() + message.size(), maxExpandedBytes));
   for (size_t i = 0; i < body.size();) {
-    bool replaced = false;
-    if (body[i] == '{') {
-      for (const auto& field : fields) {
-        const std::string marker = std::string("{") + field.first + "}";
-        if (body.compare(i, marker.size(), marker) == 0) {
-          const std::string escaped = escapeJson(field.second);
-          if (escaped.size() > maxExpandedBytes - result.size()) return "";
-          result += escaped;
-          i += marker.size();
-          replaced = true;
-          break;
-        }
-      }
+    if (const TemplateField* field = matchField(fields, body, i, body.size())) {
+      const std::string escaped = escapeJson(field->second);
+      if (escaped.size() > maxExpandedBytes - result.size()) return "";
+      result += escaped;
+      i += std::char_traits<char>::length(field->first) + 2;
+      continue;
     }
-    if (!replaced) {
-      if (result.size() == maxExpandedBytes) return "";
-      result += body[i++];
-    }
+    if (result.size() == maxExpandedBytes) return "";
+    result += body[i++];
   }
   return result;
 }
@@ -280,6 +383,23 @@ std::vector<std::string> wecomPayloads(const std::string& sender,
                                      const std::string& message,
                                      const std::string& timestamp,
                                      const NotificationContext& context) {
+  std::string rendered;
+  if (!context.textTemplate.empty() &&
+      renderTextTemplate(context.textTemplate, sender, message, timestamp, context, rendered) &&
+      hasVisibleText(rendered)) {
+    // Custom format: split the whole rendered text; part labels only when needed.
+    // A template that falls back (too long / blank) uses the built-in split below,
+    // so every part keeps the receive heading.
+    auto chunks = splitUtf8(rendered, 2048 - 48);
+    std::vector<std::string> payloads;
+    for (size_t i = 0; i < chunks.size(); ++i) {
+      std::string content;
+      if (chunks.size() > 1) content = "分段 " + std::to_string(i + 1) + "/" + std::to_string(chunks.size()) + "\n";
+      content += chunks[i];
+      payloads.push_back("{\"msgtype\":\"text\",\"text\":{\"content\":\"" + escapeJson(content) + "\"}}");
+    }
+    return payloads;
+  }
   const std::string heading = notificationHeading(sender, timestamp, context);
   if (heading.size() > 1280) return {};
   // Leave room for part numbering. WeCom's text.content limit is in UTF-8 bytes.
