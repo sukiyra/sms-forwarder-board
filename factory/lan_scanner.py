@@ -12,20 +12,38 @@ import webbrowser
 from typing import Iterable
 
 try:
-    from .lan_discovery import DiscoveredDevice, discover_devices, local_ipv4_addresses
+    from .lan_discovery import (
+        DiscoveredDevice,
+        ScanInterface,
+        discover_devices,
+        estimate_scan_seconds,
+        local_ipv4_addresses,
+        scan_plan,
+        swept_networks,
+    )
 except ImportError:
-    from lan_discovery import DiscoveredDevice, discover_devices, local_ipv4_addresses
+    from lan_discovery import (
+        DiscoveredDevice,
+        ScanInterface,
+        discover_devices,
+        estimate_scan_seconds,
+        local_ipv4_addresses,
+        scan_plan,
+        swept_networks,
+    )
 
 
 APP_NAME = "SMS Forwarder 局域网发现工具"
+SCAN_TIMEOUT = 3.5
 
 
 class ScannerApp:
-    def __init__(self, root) -> None:
+    def __init__(self, root, sweep: bool = True) -> None:
         import tkinter as tk
         from tkinter import messagebox, ttk
 
         self.root = root
+        self.sweep = sweep
         self.tk = tk
         self.ttk = ttk
         self.messagebox = messagebox
@@ -52,9 +70,14 @@ class ScannerApp:
         frame = ttk.Frame(root, padding=18)
         frame.pack(fill="both", expand=True)
         ttk.Label(frame, text="SMS Forwarder 设备发现", style="Title.TLabel").pack(anchor="w")
+        intro = (
+            "逐个探测本机所在网段的每个地址，查找 SMS Forwarder 设备。"
+            if sweep
+            else "只发送广播查找 SMS Forwarder 设备（已关闭逐个探测）。"
+        )
         ttk.Label(
             frame,
-            text="自动查找同一局域网内的设备。发现报文不会读取手机号、ICCID、Wi-Fi 密码或通知密钥。",
+            text=intro + "不会读取手机号、ICCID、Wi-Fi 密码或通知密钥。",
             style="Hint.TLabel",
         ).pack(anchor="w", pady=(3, 14))
 
@@ -98,23 +121,47 @@ class ScannerApp:
         root.after(100, self.poll_events)
         root.after(350, self.start_scan)
 
-    def update_adapters(self) -> None:
+    def update_adapters(self) -> list[ScanInterface]:
         addresses = local_ipv4_addresses()
-        self.adapters_var.set("本机 IPv4：" + ("、".join(addresses) if addresses else "未检测到"))
+        plan = scan_plan(addresses, sweep=self.sweep)
+        networks = swept_networks(plan)
+        text = "本机 IPv4：" + ("、".join(addresses) if addresses else "未检测到")
+        if networks:
+            text += "    扫描网段：" + "、".join(networks)
+        elif not self.sweep:
+            text += "    已关闭逐个探测（--no-sweep），仅发送广播"
+        else:
+            text += "    没有可逐个探测的私有网段，仅发送广播"
+        self.adapters_var.set(text)
+        return plan
 
     def start_scan(self) -> None:
         if self.scanning:
             return
         self.scanning = True
         self.cancel_event.clear()
+        # Start from an empty list: the same board can be keyed by IP in one scan (old firmware,
+        # found over HTTP) and by chip ID in the next (after an upgrade).
+        self.tree.delete(*self.tree.get_children())
+        self.rows.clear()
+        self.devices.clear()
+        self.selection_changed()
         self.scan_button.configure(state="disabled", text="正在扫描…")
-        self.status_var.set("正在广播发现请求，约需 3 秒")
-        self.update_adapters()
+        plan = self.update_adapters()
+        networks = swept_networks(plan)
+        seconds = estimate_scan_seconds(plan, SCAN_TIMEOUT, legacy=self.sweep)
+        self.status_var.set(
+            f"正在逐个探测 {'、'.join(networks)}，约需 {seconds} 秒"
+            if networks
+            else f"正在广播发现请求，约需 {seconds} 秒"
+        )
 
         def worker() -> None:
             try:
                 result = discover_devices(
-                    timeout=3.5,
+                    timeout=SCAN_TIMEOUT,
+                    sweep=self.sweep,
+                    plan=plan,
                     on_device=lambda device: self.events.put(("device", device)),
                     cancelled=self.cancel_event.is_set,
                 )
@@ -126,15 +173,19 @@ class ScannerApp:
 
     def add_device(self, device: DiscoveredDevice) -> None:
         self.devices[device.identity] = device
-        values = (
-            device.ip,
-            device.firmware,
-            device.modem,
-            "支持" if device.ota else "不支持",
-            "配置热点" if device.ap_mode else "局域网",
-            device.mac,
-            device.chip_id,
-        )
+        if device.legacy:
+            # Recognised over HTTP only: firmware before v1.6.0 does not report these details.
+            values = (device.ip, "v1.6.0 之前（未知）", "未知", "未知", "未知", "—", "—")
+        else:
+            values = (
+                device.ip,
+                device.firmware,
+                device.modem,
+                "支持" if device.ota else "不支持",
+                "配置热点" if device.ap_mode else "局域网",
+                device.mac,
+                device.chip_id,
+            )
         if device.identity in self.rows:
             self.tree.item(self.rows[device.identity], values=values)
         else:
@@ -182,11 +233,14 @@ class ScannerApp:
                     self.scanning = False
                     self.scan_button.configure(state="normal", text="重新扫描")
                     count = len(value)
-                    self.status_var.set(
-                        f"扫描完成，共发现 {count} 台设备"
-                        if count
-                        else "未发现设备；请确认电脑与设备在同一局域网且未启用 AP 隔离"
-                    )
+                    legacy = sum(1 for item in value if item.legacy)
+                    if not count:
+                        message = "未发现设备；请确认设备已通电、与电脑连在同一网段，且路由器未启用 AP 隔离"
+                    elif legacy:
+                        message = f"扫描完成，共发现 {count} 台设备，其中 {legacy} 台为旧固件，建议升级"
+                    else:
+                        message = f"扫描完成，共发现 {count} 台设备"
+                    self.status_var.set(message)
                 elif kind == "error":
                     self.scanning = False
                     self.scan_button.configure(state="normal", text="重新扫描")
@@ -200,7 +254,17 @@ class ScannerApp:
 def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=APP_NAME)
     parser.add_argument("--json", action="store_true", help="扫描后输出 JSON，不打开窗口")
-    parser.add_argument("--timeout", type=float, default=3.5, help="扫描秒数，范围 0.5-30")
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=SCAN_TIMEOUT,
+        help="发现请求至少发送和等待的秒数，范围 0.5-30；逐个探测和旧固件识别完成前不会提前结束",
+    )
+    parser.add_argument(
+        "--no-sweep",
+        action="store_true",
+        help="只发送广播，不逐个探测同网段地址，也不识别旧固件",
+    )
     return parser.parse_args(argv)
 
 
@@ -209,13 +273,13 @@ def main(argv: Iterable[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     args = parse_args(argv)
     if args.json:
-        devices = discover_devices(args.timeout)
+        devices = discover_devices(args.timeout, sweep=not args.no_sweep)
         print(json.dumps([item.to_dict() for item in devices], ensure_ascii=False, indent=2))
         return 0
     import tkinter as tk
 
     root = tk.Tk()
-    ScannerApp(root)
+    ScannerApp(root, sweep=not args.no_sweep)
     root.mainloop()
     return 0
 
