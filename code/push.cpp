@@ -171,7 +171,9 @@ pushprotocol::NotificationContext notificationContext(bool complete, bool test) 
   pushprotocol::NotificationContext context;
   // All modem values are cached. Notification formatting never issues AT commands.
   if (simManagerIsPresent()) {
-    context.receiver = simManagerPhoneNumber().c_str();
+    String phone;
+    context.receiverSource = simpolicy::phoneSourceName(simManagerDisplayPhone(phone));
+    context.receiver = phone.c_str();
     context.profile = esimActiveProfileLabel().c_str();
     context.simType = esimCapabilityKnown()
         ? (esimIsSupported() ? "eSIM / eUICC" : "实体 SIM") : "SIM";
@@ -248,6 +250,7 @@ static bool sendToChannelAttempt(const PushChannel& channel, const char* sender,
       getUrl += "&message=" + urlEncode(String(message));
       getUrl += "&timestamp=" + urlEncode(String(timestamp));
       getUrl += "&receiver=" + urlEncode(String(context.receiver.c_str()));
+      getUrl += "&receiverSource=" + urlEncode(String(context.receiverSource.c_str()));
       getUrl += "&profile=" + urlEncode(String(context.profile.c_str()));
       getUrl += "&carrier=" + urlEncode(String(context.carrier.c_str()));
       getUrl += "&plmn=" + urlEncode(String(context.plmn.c_str()));

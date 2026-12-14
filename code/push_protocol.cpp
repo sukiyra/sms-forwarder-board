@@ -183,6 +183,12 @@ std::string simInfoLabel(const NotificationContext& context) {
   return label;
 }
 
+std::string receiverNote(const NotificationContext& context) {
+  if (context.receiver.empty()) return std::string();
+  return context.receiverSource == "manual" ? std::string("（手动填写）")
+                                            : std::string("（卡内号码，未验证）");
+}
+
 std::string carrierInfoLabel(const NotificationContext& context) {
   std::string label = context.carrier;
   if (!context.plmn.empty()) appendJoined(label, "[" + context.plmn + "]", " ");
@@ -203,7 +209,7 @@ std::string notificationHeading(const std::string& sender,
   std::string heading = std::string("短信转发 · ") + eventLabel(context) + "\n";
   heading += "发送者：" + (sender.empty() ? std::string("未知发送方") : sender) + "\n";
   heading += "接收号码：" + (context.receiver.empty() ? std::string("SIM 未提供")
-                                                          : context.receiver + "（卡内号码，未验证）") + "\n";
+                                                          : context.receiver + receiverNote(context)) + "\n";
   const std::string simInfo = simInfoLabel(context);
   if (!simInfo.empty()) heading += "接收卡：" + simInfo + "\n";
   const std::string carrierInfo = carrierInfoLabel(context);
@@ -230,7 +236,8 @@ std::vector<TemplateField> templateFields(const std::string& sender, const std::
   return {
       {"event", eventLabel(context)}, {"sender", sender}, {"message", message},
       {"timestamp", timestamp}, {"display_time", displayTimestampChina(timestamp)},
-      {"receiver", context.receiver}, {"sim_info", simInfoLabel(context)},
+      {"receiver", context.receiver}, {"receiver_note", receiverNote(context)},
+      {"sim_info", simInfoLabel(context)},
       {"profile", context.profile}, {"sim_type", context.simType},
       {"carrier_info", carrierInfoLabel(context)}, {"carrier", context.carrier},
       {"plmn", context.plmn}, {"iccid_tail", context.iccidTail},
@@ -339,6 +346,7 @@ std::string webhookJson(const std::string& sender, const std::string& message,
   doc["timestamp"] = timestamp;
   doc["receiver"] = context.receiver;
   doc["receiverVerified"] = false;
+  doc["receiverSource"] = context.receiverSource;
   doc["profile"] = context.profile;
   doc["simType"] = context.simType;
   doc["carrier"] = context.carrier;

@@ -82,6 +82,23 @@ int main() {
   assert(doc["sender"] == "sender" && doc["message"].as<std::string>() == special);
   assert(doc["timestamp"] == "raw-time" && doc["receiver"] == context.receiver);
   assert(doc["receiverVerified"] == false && doc["complete"] == false);
+  assert(doc["receiverSource"] == "");
+  // A number typed on the settings page is labelled as such, never as the card's.
+  assert(receiverNote(context) == "（卡内号码，未验证）");
+  assert(receiverNote(NotificationContext{}).empty());
+  {
+    NotificationContext manual = context;
+    manual.receiverSource = "manual";
+    assert(receiverNote(manual) == "（手动填写）");
+    const auto text = notificationText("s", "m", "t", manual);
+    assert(text.find("接收号码：+8613800138000（手动填写）\n") != std::string::npos);
+    assert(text.find("未验证") == std::string::npos);
+    assert(!deserializeJson(doc, webhookJson("s", "m", "t", manual)));
+    assert(doc["receiverSource"] == "manual" && doc["receiverVerified"] == false);
+    manual.receiver.clear();
+    assert(receiverNote(manual).empty());
+    assert(notificationText("s", "m", "t", manual).find("接收号码：SIM 未提供\n") != std::string::npos);
+  }
   assert(escapeHtml("<b>\"&'\n") == "&lt;b&gt;&quot;&amp;&#39;<br>");
   assert(!deserializeJson(doc, renderJsonTemplate(
       R"({"text":"{notification}","body":"{message}","to":"{receiver}","unknown":"{unknown}"})",
@@ -120,14 +137,18 @@ int main() {
   assert(carrierInfoLabel(context) == "中国联通 [46001]");
   assert(deviceInfoLabel(context) == "短信网关 · ML307A · D869B7E05380");
   const std::string starter =
-      "短信转发 · {event}\n发送者：{sender}\n接收号码：{receiver}（卡内号码，未验证）\n接收卡：{sim_info}\n"
+      "短信转发 · {event}\n发送者：{sender}\n接收号码：{receiver}{receiver_note}\n接收卡：{sim_info}\n"
       "运营商：{carrier_info}\nICCID：尾号 {iccid_tail}\n设备：{device_info}\n时间：{display_time}\n"
       "接收状态：{receive_status}\n\n内容：\n{message}";
-  for (bool complete : {false, true}) {
-    context.complete = complete;
-    assert(renderTextTemplate(starter, "+861", "body", "2026-09-06T12:20:02Z", context, rendered));
-    assert(rendered == notificationDefaultText("+861", "body", "2026-09-06T12:20:02Z", context));
+  for (const char* source : {"", "sim", "manual"}) {
+    context.receiverSource = source;
+    for (bool complete : {false, true}) {
+      context.complete = complete;
+      assert(renderTextTemplate(starter, "+861", "body", "2026-09-06T12:20:02Z", context, rendered));
+      assert(rendered == notificationDefaultText("+861", "body", "2026-09-06T12:20:02Z", context));
+    }
   }
+  context.receiverSource.clear();
   context.complete = false;
   NotificationContext partial;
   partial.simType = "实体 SIM";

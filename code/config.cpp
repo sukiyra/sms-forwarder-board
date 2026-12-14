@@ -74,6 +74,12 @@ bool saveConfig() {
   putStrIf("smtpPass", config.smtpPass);
   putStrIf("smtpSendTo", config.smtpSendTo);
   putStrIf("adminPhone", config.adminPhone);
+  // One key "<ICCID tail>|<number>", so the number and the card it belongs to are
+  // always written together (a half-failed save must not pair one card's number
+  // with another card).
+  putStrIf("manualPhone", config.manualPhone.length()
+                              ? config.manualPhoneIccid + "|" + config.manualPhone
+                              : String());
   noteWrite(preferences.putString("webUser", config.webUser));
   noteWrite(preferences.putString("webPass", config.webPass));
   putStrIf("numBlkList", config.numberBlackList);
@@ -149,6 +155,12 @@ void loadConfig() {
   config.smtpPass = preferences.getString("smtpPass", "");
   config.smtpSendTo = preferences.getString("smtpSendTo", "");
   config.adminPhone = preferences.getString("adminPhone", "");
+  {
+    const String packed = preferences.getString("manualPhone", "");
+    const int bar = packed.indexOf('|');
+    config.manualPhoneIccid = bar > 0 ? packed.substring(0, bar) : String();
+    config.manualPhone = bar >= 0 ? packed.substring(bar + 1) : String();
+  }
   config.webUser = preferences.getString("webUser", DEFAULT_WEB_USER);
   config.webPass = preferences.getString("webPass", DEFAULT_WEB_PASS);
   config.numberBlackList = preferences.getString("numBlkList", "");
@@ -174,6 +186,9 @@ void loadConfig() {
   config.brandTitle = preferences.getString("brandTitle", "SMS FWD");
   config.brandSub = preferences.getString("brandSub", "愿你天黑有灯,下雨有伞");
   config.notifyTemplate = preferences.isKey("notifyTpl") ? preferences.getString("notifyTpl", "") : String();
+  // Formats saved from the v1.7.x editor start hard-coded the note after {receiver};
+  // it now depends on where the number came from (card or typed on the settings page).
+  config.notifyTemplate.replace("{receiver}（卡内号码，未验证）", "{receiver}{receiver_note}");
   for (int i = 0; i < MAX_CUSTOM_TASKS; i++) {
     String p = "task" + String(i);
     config.tasks[i].type = preferences.getUChar((p + "type").c_str(), TASK_NONE);

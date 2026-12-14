@@ -4,9 +4,10 @@ import socketserver
 import threading
 import time
 import unittest
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from factory import lan_discovery
+from factory import lan_discovery, lan_scanner
 from factory.lan_discovery import (
     REQUEST_PREFIX,
     ScanInterface,
@@ -152,20 +153,63 @@ class LegacyFingerprintTests(unittest.TestCase):
             "192.168.31.77", 80, "", "", "未知", "未知", False, False, via="http"
         )
         data = device.to_dict()
-        for key in ("mac", "chip_id", "firmware", "modem", "ota", "ap_mode"):
+        for key in ("mac", "chip_id", "firmware", "modem", "ota", "ap_mode", "phone", "phone_source"):
             self.assertIsNone(data[key], key)
         self.assertEqual(data["via"], "http")
         self.assertEqual(data["url"], "http://192.168.31.77/")
         current = parse_response(response(), "192.168.31.8", NONCE).to_dict()
         self.assertEqual(current["via"], "udp")
         self.assertIs(current["ota"], True)
+        self.assertIsNone(current["phone"])  # firmware up to v1.7.1 does not report it
+
+
+class PhoneNumberTests(unittest.TestCase):
+    def test_reported_number_and_source(self):
+        device = parse_response(response(phone="+8613800138000", phoneSource="sim"), "192.168.31.8", NONCE)
+        self.assertEqual((device.phone, device.phone_source), ("+8613800138000", "sim"))
+        self.assertEqual(device.to_dict()["phone"], "+8613800138000")
+        manual = parse_response(response(phone="13800138000", phoneSource="manual"), "192.168.31.8", NONCE)
+        self.assertEqual((manual.phone, manual.phone_source), ("13800138000", "manual"))
+        unknown_source = parse_response(response(phone="10086", phoneSource="guess"), "192.168.31.8", NONCE)
+        self.assertEqual((unknown_source.phone, unknown_source.phone_source), ("10086", ""))
+
+    def test_older_firmware_reports_no_number(self):
+        device = parse_response(response(), "192.168.31.8", NONCE)
+        self.assertIsNone(device.phone)
+        self.assertIsNone(device.phone_source)
+
+    def test_bad_number_keeps_the_device(self):
+        for bad in ("", "12", "+1", "+86 138", "138-0013", "\uff11\uff13\uff18", "1" * 25, "+" + "1" * 24,
+                    "13800138000\n", 13800138000, None, ["1"], True):
+            device = parse_response(response(phone=bad, phoneSource="sim"), "192.168.31.8", NONCE)
+            self.assertEqual((device.phone, device.phone_source), ("", ""), repr(bad))
+            self.assertEqual(device.chip_id, "D869B7E05380")
+
+    def test_phone_label(self):
+        base = parse_response(response(), "192.168.31.8", NONCE)
+        self.assertEqual(lan_scanner.phone_label(base), "需升级固件")
+        self.assertEqual(lan_scanner.phone_label(replace(base, phone="", phone_source="")), "未设置")
+        self.assertEqual(
+            lan_scanner.phone_label(replace(base, phone="", phone_source="", ap_mode=True)), "热点模式不显示"
+        )
+        self.assertEqual(lan_scanner.phone_label(replace(base, phone="+8613800138000", phone_source="sim")),
+                         "+8613800138000")
+        self.assertEqual(lan_scanner.phone_label(replace(base, phone="13800138000", phone_source="manual")),
+                         "13800138000（手动）")
+        legacy = lan_discovery.DiscoveredDevice("192.168.31.77", 80, "", "", "未知", "未知", False, False, via="http")
+        self.assertEqual(lan_scanner.phone_label(legacy), "未知")
 
 
 # ---------------------------------------------------------------------------------------------
 # End-to-end scans against simulated boards. Everything binds to and sends to 127.0.0.x only;
 # nothing leaves this machine.
 
-CHIPS = {"127.0.0.2": "0000000000A2", "127.0.0.3": "0000000000A3", "127.0.0.7": "0000000000A7"}
+CHIPS = {
+    "127.0.0.2": "0000000000A2",
+    "127.0.0.3": "0000000000A3",
+    "127.0.0.7": "0000000000A7",
+    "127.0.0.9": "0000000000A9",
+}
 BOARD_ROUTES = {
     "/api/brand": {"ok": True, "title": "短信转发器", "sub": "SMS Forwarder"},
     "/api/session": {"authenticated": False},
@@ -178,8 +222,9 @@ class FakeUdpBoard:
     ``ignore_first`` drops the first request, like a board whose Wi-Fi was dozing.
     """
 
-    def __init__(self, address, port, answer=True, ignore_first=False):
+    def __init__(self, address, port, answer=True, ignore_first=False, extra=None):
         self.address = address
+        self.extra = dict(extra or {})
         self.answer = answer
         self.ignore_next = ignore_first
         self.requests = 0
@@ -221,6 +266,7 @@ class FakeUdpBoard:
                 "ota": True,
                 "apMode": False,
             }
+            payload.update(self.extra)
             self.sock.sendto(json.dumps(payload).encode(), remote)
             self.last_reply = time.monotonic()
 
@@ -391,6 +437,15 @@ class LateAndSlowBoardTests(unittest.TestCase):
         self.assertGreaterEqual(board.requests, 2)
         self.assertEqual([(d.ip, d.via, d.chip_id) for d in devices], [("127.0.0.7", "udp", "0000000000A7")])
         self.assertEqual([(d.ip, d.via) for d in reported], [("127.0.0.7", "udp")])
+
+    def test_scan_reports_the_board_number(self):
+        udp_port = free_port_pair(["127.0.0.9"], socket.SOCK_DGRAM)
+        self.udp_board("127.0.0.9", udp_port, extra={"phone": "+8613800138000", "phoneSource": "manual"})
+        plan = [ScanInterface("127.0.0.1", (), ("127.0.0.9",), "127.0.0.9/32")]
+        devices = lan_discovery._run_scan(plan, 0.6, None, None, discovery_port=udp_port, legacy_port=None)
+        self.assertEqual([(d.ip, d.phone, d.phone_source) for d in devices],
+                         [("127.0.0.9", "+8613800138000", "manual")])
+        self.assertEqual(lan_scanner.phone_label(devices[0]), "+8613800138000（手动）")
 
     def test_slow_old_board_is_collected_after_the_timeout(self):
         udp_port = free_port_pair(["127.0.0.8"], socket.SOCK_DGRAM)  # nothing listens: old firmware

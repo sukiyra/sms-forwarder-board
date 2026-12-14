@@ -82,6 +82,9 @@ char responseBuffer[RESPONSE_CAPACITY];
 size_t responseLength = 0;
 String activeIccidTail;
 String activePhoneNumber;
+// AT+CNUM has been answered (or given up) for the inserted card, so an empty
+// activePhoneNumber means "the card stores no number" rather than "not read yet".
+bool activeCnumChecked = false;
 String activeHomePlmn;
 int activeRegistrationStatus = -1;
 bool signalKnown = false;
@@ -97,6 +100,10 @@ unsigned long signalNextAt = 0;
 unsigned long simErrorStartedAt = 0;
 unsigned long configurationStartedAt = 0;
 String stateDetail;
+// First verdict line of the last AT+CPIN? answer ("+CPIN: READY", "+CME ERROR: 10",
+// "ERROR", "无响应"). Logged when it changes, so a card that is not recognised
+// leaves the modem's own answer in the log for diagnosis.
+String lastCpinResponse;
 
 bool elapsed(unsigned long now, unsigned long deadline) {
   return static_cast<long>(now - deadline) >= 0;
@@ -120,7 +127,9 @@ const char* stateMessage(SimState value) {
       return stateDetail.length()
                  ? stateDetail.c_str()
                  : (present ? "SIM 已识别，正在恢复短信服务" : "正在检测 SIM 卡");
-    case SIM_ABSENT: return "未检测到 SIM 卡";
+    case SIM_ABSENT:
+      // The board has no card-detect switch: the modem only reads the card at power-up.
+      return "未检测到 SIM 卡；插卡或重插后请断电 10 秒再上电，并检查卡的方向和卡托锁扣";
     case SIM_PIN_REQUIRED: return "SIM 卡需要 PIN 解锁";
     case SIM_PUK_REQUIRED: return "SIM 卡需要 PUK 解锁";
     case SIM_READY: return smsReady ? "SIM 已就绪" : "SIM 已识别，短信服务尚未就绪";
@@ -170,6 +179,37 @@ bool responseHas(const char* value) {
 
 bool responseError() {
   return lineEquals("ERROR") || responseHas("+CME ERROR:") || responseHas("+CMS ERROR:");
+}
+
+String cpinVerdictLine() {
+  size_t start = 0;
+  while (start < responseLength) {
+    size_t end = start;
+    while (end < responseLength && responseBuffer[end] != '\n') ++end;
+    size_t s = start;
+    size_t e = end;
+    while (s < e && (responseBuffer[s] == '\r' || responseBuffer[s] == ' ')) ++s;
+    while (e > s && (responseBuffer[e - 1] == '\r' || responseBuffer[e - 1] == ' ')) --e;
+    const size_t length = e - s;
+    const char* line = responseBuffer + s;
+    if ((length >= 6 && memcmp(line, "+CPIN:", 6) == 0) ||
+        (length >= 11 && memcmp(line, "+CME ERROR:", 11) == 0) ||
+        (length == 5 && memcmp(line, "ERROR", 5) == 0)) {
+      String verdict;
+      const size_t keep = length > 48 ? 48 : length;
+      verdict.reserve(keep);
+      for (size_t i = 0; i < keep; ++i) verdict += line[i];
+      return verdict;
+    }
+    start = end + 1;
+  }
+  return String();
+}
+
+void noteCpinResponse(const String& verdict) {
+  if (verdict == lastCpinResponse) return;
+  lastCpinResponse = verdict;
+  logCaptureLn(String("SIM 检测原始响应：") + (verdict.length() ? verdict : String("（无结论）")));
 }
 
 int cmeErrorCode() {
@@ -393,6 +433,7 @@ void invalidateCardCaches() {
   probeRegistrationNext = false;
   activeIccidTail = "";
   activePhoneNumber = "";
+  activeCnumChecked = false;
   activeHomePlmn = "";
   activeRegistrationStatus = -1;
   clearSignalCache();
@@ -617,6 +658,7 @@ void scheduleConfigurationRetry(WireStage failedStage) {
 void handleWireResult(WireStage completed, bool ok) {
   if (completed == WIRE_CPIN) {
     Observation observation = parseCpinObservation();
+    noteCpinResponse(cpinVerdictLine());
     releaseWire();
     observe(observation);
     return;
@@ -703,6 +745,7 @@ void handleWireResult(WireStage completed, bool ok) {
       // Many operators do not provision MSISDN on the SIM. Treat an empty or
       // unsupported CNUM response as normal and continue SMS configuration.
       activePhoneNumber = "";
+      activeCnumChecked = true;
       startWire("AT+CIMI", WIRE_CIMI);
     } else if (completed == WIRE_CIMI) {
       activeHomePlmn = "";
@@ -764,6 +807,7 @@ void handleWireResult(WireStage completed, bool ok) {
       break;
     case WIRE_CNUM:
       activePhoneNumber = phoneNumber;
+      activeCnumChecked = true;
       startWire("AT+CIMI", WIRE_CIMI);
       break;
     case WIRE_CIMI:
@@ -794,7 +838,7 @@ void handleWireResult(WireStage completed, bool ok) {
       configurationStartedAt = 0;
       stateDetail = "";
       publishState(SIM_READY, true, true);
-      smsScanStoredMessages("SM", 50);
+      smsScanStoredMessages("SM", SMS_BOOT_SCAN_LAST_INDEX);
       signalNextAt = millis();
       nextActionAt = millis() + DETECT_INTERVAL_READY_MS;
       break;
@@ -834,6 +878,7 @@ void drainWire() {
         startWire("AT+CNUM", WIRE_CNUM);
       } else if (completed == WIRE_CNUM) {
         activePhoneNumber = "";
+        activeCnumChecked = true;
         startWire("AT+CIMI", WIRE_CIMI);
       } else if (completed == WIRE_CIMI) {
         activeHomePlmn = "";
@@ -858,6 +903,7 @@ void drainWire() {
     WireStage completed = wireStage;
     releaseWire();
     if (completed == WIRE_CPIN) {
+      noteCpinResponse("无响应");
       observe(OBS_UNKNOWN);
     } else if (completed == WIRE_CEREG_PROBE) {
       probeRegistrationNext = false;
@@ -878,6 +924,7 @@ void drainWire() {
       startWire("AT+CNUM", WIRE_CNUM);
     } else if (completed == WIRE_CNUM) {
       activePhoneNumber = "";
+      activeCnumChecked = true;
       startWire("AT+CIMI", WIRE_CIMI);
     } else if (completed == WIRE_CIMI) {
       activeHomePlmn = "";
@@ -911,9 +958,11 @@ void simManagerBegin() {
   simErrorStartedAt = 0;
   configurationStartedAt = 0;
   stateDetail = "";
+  lastCpinResponse = "";
   modemReady = false;
   activeIccidTail = "";
   activePhoneNumber = "";
+  activeCnumChecked = false;
   activeHomePlmn = "";
   activeRegistrationStatus = -1;
   clearSignalCache();
@@ -1014,6 +1063,22 @@ String simManagerPhoneNumber() {
   return activePhoneNumber;
 }
 
+simpolicy::PhoneSource simManagerDisplayPhone(String &number) {
+  const simpolicy::PhoneSource source = simpolicy::phoneSource(
+      known && present, activeCnumChecked, activePhoneNumber.c_str(),
+      config.manualPhone.c_str(), config.manualPhoneIccid.c_str(), activeIccidTail.c_str());
+  number = source == simpolicy::PhoneSource::Sim      ? activePhoneNumber
+           : source == simpolicy::PhoneSource::Manual ? config.manualPhone
+                                                      : String();
+  return source;
+}
+
+bool simManagerManualPhoneApplies() {
+  return simpolicy::manualPhoneApplies(config.manualPhone.c_str(),
+                                       config.manualPhoneIccid.c_str(),
+                                       activeIccidTail.c_str());
+}
+
 String simManagerHomePlmn() {
   return activeHomePlmn;
 }
@@ -1060,6 +1125,10 @@ const char* simManagerStateName() {
 
 const char* simManagerMessage() {
   return stateMessage(state);
+}
+
+String simManagerLastCpinResponse() {
+  return lastCpinResponse;
 }
 
 uint32_t simManagerGeneration() {

@@ -19,6 +19,7 @@
 | `smtpPass` | String | `config.smtpPass` |
 | `smtpSendTo` | String | `config.smtpSendTo` |
 | `adminPhone` | String | `config.adminPhone` |
+| `manualPhone` | String | `"<ICCID 尾号>\|<号码>"`：`config.manualPhoneIccid` 与 `config.manualPhone`（本机号码，SIM 未存储号码时手动填写；为空时删除 key） |
 | `webUser` | String | `config.webUser` |
 | `webPass` | String | `config.webPass` |
 | `numBlkList` | String | `config.numberBlackList` |
@@ -388,7 +389,7 @@ ISO 8601 UTC 形式（与真实短信相同；时间未同步时为空），其�
 - `defaultText`：内置格式正文。
 - `maxTemplateBytes` / `maxRenderedBytes`：模板与渲染结果的字节上限（`kMaxTextTemplateBytes` / `kMaxRenderedTextBytes`）。
 - `vars`：`pushprotocol::templateFields` 的全部变量（`event`、`sender`、`message`、`timestamp`、
-  `display_time`、`receiver`、`sim_info`、`profile`、`sim_type`、`carrier_info`、`carrier`、`plmn`、
+  `display_time`、`receiver`、`receiver_note`、`sim_info`、`profile`、`sim_type`、`carrier_info`、`carrier`、`plmn`、
   `iccid_tail`、`device_info`、`device`、`device_id`、`model`、`receive_status`、`notification`）
   的样例值，供页面在保存前本地预览（与 `pushprotocol::renderTextTemplate` 同一规则）。
 
@@ -421,11 +422,18 @@ ISO 8601 UTC 形式（与真实短信相同；时间未同步时为空），其�
 
 作为数据使用的字段超出字节上限时整体拒绝，不再静默截断（截断会留下残缺的 URL 或 JSON）：
 返回 `400 {"ok":false,"error":"input_too_long","field":"push0body","message":"推送通道 1 的自定义请求体超过 768 字节，请缩短后重试"}`，
-且不修改任何配置。上限（UTF-8 字节）：`webUser` 64、`webPass` 128、`adminPhone` 32、
+且不修改任何配置。上限（UTF-8 字节）：`webUser` 64、`webPass` 128、`adminPhone` 32、`manualPhone` 32、
 `numberBlackList` 512、`apiToken` 64、`smtpServer` / `smtpUser` / `smtpSendTo` 128、`smtpPass` 192、
 `task{i}param` 256、`task{i}hdrs` 384、`task{i}tbody` 512、`push{i}url` 512、`push{i}k1` / `k2` 256、
 `push{i}body` 768。只用于显示的名称（`brandTitle` 24、`brandSub` 40、`task{i}name` 24、
 `push{i}name` 48）仍按 UTF-8 字符边界截断。网页在提交前按字节检查同样的上限。
+
+`manualPhone`（本机号码）去掉空格和 `-` 后只能是数字和开头的 `+`，共 3–24 位，否则返回
+`400 {"ok":false,"error":"invalid_phone","field":"manualPhone",...}`。号码绑定保存时插着的卡的 ICCID 尾号
+（读不到 ICCID 时对任何卡有效）；`GET /api/config` 只在它属于当前卡时回显。网页同时提交 `manualPhoneShown`（表单载入时显示的值），
+只有 `manualPhone` 与它不同时才保存并重新绑定；不带 `manualPhoneShown` 的客户端则与当前回显值比较。
+`GET /api/status` 的 `sim.phoneNumber` 是要显示的本机号码：卡内号码（`AT+CNUM`）优先，卡内没有时才用手动号码；
+`sim.phoneSource` 为 `sim`、`manual` 或空。`sim.cpin` 是模组最近一次回答 `AT+CPIN?` 的结论行（如 `+CME ERROR: 10`），用于排查无法识别 SIM 卡。
 
 渲染规则（`renderTextTemplate`）：逐行替换已知变量；一行含至少一个已知变量且这些变量全为空时整行省略；
 未知 `{xxx}` 原样保留；变量值中的 `{...}` 不再替换；最终输出超过 4096 字节（`kMaxRenderedTextBytes`）
@@ -443,7 +451,7 @@ Server酱、Gotify 与邮件使用这段正文。企业微信单条上限 2048 �
 ### 通知 Webhook 的接收信息
 
 POST JSON 保留 `sender`、`message`、`timestamp`，添加 `receiver`、
-`receiverVerified`（固定为 `false`，AT+CNUM 未经业务号码验证）、`profile`、
+`receiverVerified`（固定为 `false`，号码未经业务验证）、`receiverSource`（`sim` 为卡内号码，`manual` 为手动填写，空为未知）、`profile`、
 `simType`、`carrier`、`plmn`、`iccidTail`、`device`、`deviceId`、`model`、
 `displayTime`、`complete` 和 `test`。未读取的字符串字段为空。时间原值继续
 用于机器处理，`displayTime` 用于北京时间展示。GET 会附加同名接收卡与设备字符串参数。

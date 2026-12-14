@@ -3,6 +3,7 @@
 #include "globals.h"
 #include "ota_manager.h"
 #include "push.h"
+#include "sim_manager.h"
 #include "web_handlers.h"
 
 #include <WiFiUdp.h>
@@ -121,8 +122,14 @@ void handlePacket(int packetSize) {
   bool apMode = false;
   if (!selectReplyAddress(remote, replyIp, apMode)) return;
 
+  // The board's own number lets the LAN scanner tell boards apart. Never in
+  // hotspot mode: the setup hotspot has no password, so anyone could join it.
+  String phone;
+  simpolicy::PhoneSource phoneSource = simpolicy::PhoneSource::None;
+  if (!apMode) phoneSource = simManagerDisplayPhone(phone);
+
   String response;
-  response.reserve(360);
+  response.reserve(420);
   response = "{\"protocol\":1,\"product\":\"sms-forwarder-board\",\"nonce\":\"";
   response += packet + prefixLength;
   response += "\",\"firmware\":\"" FIRMWARE_VERSION "\",\"ip\":\"";
@@ -131,6 +138,10 @@ void handlePacket(int packetSize) {
   response += apMode ? WiFi.softAPmacAddress() : WiFi.macAddress();
   response += "\",\"chipId\":\"" + chipId() + "\",\"modem\":\"";
   response += jsonEscape(detectedModemFamily);
+  response += "\",\"phone\":\"";
+  response += jsonEscape(phone);
+  response += "\",\"phoneSource\":\"";
+  response += simpolicy::phoneSourceName(phoneSource);
   response += "\",\"ota\":" + String(otaManagerSupported() ? "true" : "false");
   response += ",\"apMode\":" + String(apMode ? "true" : "false") + "}";
 

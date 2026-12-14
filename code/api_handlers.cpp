@@ -145,8 +145,10 @@ void handleApiStatus() {
   const uint8_t heapFragmentation =
       healthpolicy::fragmentationPercent(heapFree, heapLargest);
   const uint8_t storageUsedPercent = healthpolicy::usedPercent(storageUsed, storageTotal);
+  String displayPhone;
+  const simpolicy::PhoneSource displayPhoneSource = simManagerDisplayPhone(displayPhone);
   String json;
-  json.reserve(2450);
+  json.reserve(2500);
   json = "{\"ok\":true,\"firmware\":\"" FIRMWARE_VERSION "\",\"uptime\":" + String(millis() / 1000) +
          ",\"heap\":" + String(heapFree) + ",\"epoch\":" + String(static_cast<unsigned long>(time(nullptr))) +
          ",\"wifi\":{\"connected\":" + String(WiFi.isConnected() ? "true" : "false") +
@@ -187,7 +189,8 @@ void handleApiStatus() {
          ",\"present\":" + String(simManagerIsPresent() ? "true" : "false") +
          ",\"ready\":" + String(simManagerIsReady() ? "true" : "false") +
          ",\"smsReady\":" + String(simManagerSmsReady() ? "true" : "false") +
-         ",\"phoneNumber\":\"" + jsonEscape(simManagerPhoneNumber()) + "\"" +
+         ",\"phoneNumber\":\"" + jsonEscape(displayPhone) + "\",\"phoneSource\":\"" +
+         simpolicy::phoneSourceName(displayPhoneSource) + "\"" +
          ",\"homePlmn\":\"" + jsonEscape(simManagerHomePlmn()) + "\"" +
          ",\"registrationCode\":" + String(simManagerRegistrationStatus()) +
          ",\"roaming\":" + String(simManagerIsRoaming() ? "true" : "false") +
@@ -195,6 +198,7 @@ void handleApiStatus() {
          ",\"mode\":\"" + String(esimModeName()) + "\",\"esimSupported\":" +
          esimSupportedJson +
          ",\"message\":\"" + jsonEscape(simManagerMessage()) +
+         "\",\"cpin\":\"" + jsonEscape(simManagerLastCpinResponse()) +
          "\",\"generation\":" + String(simManagerGeneration()) +
          ",\"changedAt\":" + String(simManagerChangedAt()) + ",\"profile\":\"" +
          jsonEscape(activeProfile) + "\",\"name\":\"" + jsonEscape(activeProfile) +
@@ -718,7 +722,9 @@ void handleApiConfigGet() {
   json.reserve(12288);
   json = "{\"ok\":true,\"webUser\":\"" + jsonEscape(config.webUser) +
          "\",\"mustChangePassword\":" + String(config.webPass == DEFAULT_WEB_PASS ? "true" : "false") +
-         ",\"adminPhone\":\"" + jsonEscape(config.adminPhone) + "\",\"numberBlackList\":\"" +
+         ",\"adminPhone\":\"" + jsonEscape(config.adminPhone) + "\",\"manualPhone\":\"" +
+         jsonEscape(simManagerManualPhoneApplies() ? config.manualPhone : String()) +
+         "\",\"numberBlackList\":\"" +
          jsonEscape(config.numberBlackList) + "\",\"smtp\":{\"server\":\"" +
          jsonEscape(config.smtpServer) + "\",\"port\":" + String(config.smtpPort) +
          ",\"user\":\"" + jsonEscape(config.smtpUser) + "\",\"recipient\":\"" +
@@ -777,6 +783,7 @@ void handleApiConfigPost() {
   webUser.trim();
   String webPass = server.arg("webPass");
   String adminPhone = server.arg("adminPhone");
+  String manualPhone = server.arg("manualPhone");
   String blacklist = server.arg("numberBlackList");
   // Values that are used as data (URLs, keys, headers, request bodies, addresses) are
   // rejected when too long: a silent cut would store a broken URL or JSON body. Display
@@ -793,6 +800,7 @@ void handleApiConfigPost() {
   limit("webUser", webUser, 64, "管理账号");
   limit("webPass", webPass, 128, "管理密码");
   limit("adminPhone", adminPhone, 32, "管理员号码");
+  limit("manualPhone", manualPhone, 32, "本机号码");
   limit("numberBlackList", blacklist, 512, "号码黑名单");
   if (server.hasArg("apiToken")) {
     String t = server.arg("apiToken");
@@ -849,6 +857,17 @@ void handleApiConfigPost() {
                               "\",\"message\":\"" + jsonEscape(tooLongMessage) + "\"}");
     return;
   }
+  const bool hasManualPhone = server.hasArg("manualPhone");
+  if (hasManualPhone) {
+    manualPhone.trim();
+    manualPhone.replace(" ", "");
+    manualPhone.replace("-", "");
+    if (manualPhone.length() && !validSmsPhone(manualPhone)) {
+      sendJsonResponse(400, "{\"ok\":false,\"error\":\"invalid_phone\",\"field\":\"manualPhone\","
+                            "\"message\":\"本机号码只能包含数字和开头的 +，3–24 位\"}");
+      return;
+    }
+  }
 
   // Credentials before this request; after a failed save, NVS decides what changed.
   const String oldUser = config.webUser, oldPass = config.webPass;
@@ -873,6 +892,22 @@ void handleApiConfigPost() {
     credentialsChanged = true;
   }
   if (server.hasArg("adminPhone")) config.adminPhone = adminPhone;
+  if (hasManualPhone) {
+    // Only a number the user actually changed is stored, bound to the card
+    // inserted now (empty tail = ICCID unreadable = any card). The page sends
+    // back what it displayed (manualPhoneShown), because what GET would echo
+    // now can differ: right after a reboot or modem restart the ICCID is not
+    // read yet and GET echoes "", so comparing with that would erase or
+    // re-bind an untouched number. Known gap: a page left open across a card
+    // swap re-submits the old card's number, which then gets bound to the new card.
+    const String shown = server.hasArg("manualPhoneShown")
+                             ? server.arg("manualPhoneShown")
+                             : (simManagerManualPhoneApplies() ? config.manualPhone : String());
+    if (manualPhone != shown) {
+      config.manualPhone = manualPhone;
+      config.manualPhoneIccid = manualPhone.length() ? simManagerIccidTail() : String();
+    }
+  }
   if (server.hasArg("numberBlackList")) config.numberBlackList = blacklist;
   if (server.hasArg("pollSeconds")) {
     config.pollSeconds = (uint8_t)constrain(server.arg("pollSeconds").toInt(), 1, 60);

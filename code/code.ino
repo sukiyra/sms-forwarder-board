@@ -138,6 +138,7 @@ void loop() {
   operatorManagerLoop();
   simManagerLoop();
   smsStoredMessageLoop();
+  smsAdminRestartLoop();
   if (!operatorManagerIsBusy() && !simManagerIsBusy() && !smsStoredMessageIsBusy()) {
     esimManagerLoop();
   }

@@ -162,6 +162,7 @@ Namespace: "sms_config"
 ├── smtpPass    (String)
 ├── smtpSendTo  (String)
 ├── adminPhone  (String)
+├── manualPhone (String, "<ICCID 尾号>|<本机号码>"，未填写时无此 key)
 ├── webUser     (String, 默认 "admin")
 ├── webPass     (String, 默认 "admin123")
 ├── numBlkList  (String, 换行分隔)

@@ -7,7 +7,7 @@ $('#wifiNetList').addEventListener('click',function(e){if(e.target.closest('.wif
 $('#addWifiNetBtn').addEventListener('click',function(){S.wifiFormDirty=true});
 $('#resetPushBtn').addEventListener('click',function(){if(!S.config){toast('请先等待读取配置',true);return}markDirty('push',false);renderChannels(S.config);toast('已恢复为上次保存的通道')});
 // Body format; mirrors pushprotocol::renderTextTemplate. An unedited starter previews the built-in text.
-var FORMAT_STARTER='短信转发 · {event}\n发送者：{sender}\n接收号码：{receiver}（卡内号码，未验证）\n接收卡：{sim_info}\n运营商：{carrier_info}\nICCID：尾号 {iccid_tail}\n设备：{device_info}\n时间：{display_time}\n接收状态：{receive_status}\n\n内容：\n{message}';
+var FORMAT_STARTER='短信转发 · {event}\n发送者：{sender}\n接收号码：{receiver}{receiver_note}\n接收卡：{sim_info}\n运营商：{carrier_info}\nICCID：尾号 {iccid_tail}\n设备：{device_info}\n时间：{display_time}\n接收状态：{receive_status}\n\n内容：\n{message}';
 // saved: template on the device (null = unknown); filled: textarea loaded from it.
 var FMT={vars:null,text:'',builtin:'',custom:false,saved:null,err:false,draft:false,saving:false,filled:false,max:1024,renderMax:4096};
 function utf8Bytes(s){return new TextEncoder().encode(s).length}

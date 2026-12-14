@@ -37,6 +37,10 @@ MAX_RESPONSE_SIZE = 2048
 MAC_PATTERN = re.compile(r"^(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
 CHIP_ID_PATTERN = re.compile(r"^[0-9A-Fa-f]{12}$")
 NONCE_PATTERN = re.compile(r"[0-9a-f]{16}")
+# The board's own number ("本机号码"), as the firmware validates it: digits with an optional
+# leading "+", 3-24 characters in all.
+PHONE_PATTERN = re.compile(r"\+[0-9]{2,23}|[0-9]{3,24}")
+PHONE_SOURCES = frozenset({"sim", "manual"})
 
 # Only RFC 1918 networks are swept host by host; anything else (public addresses, CGNAT,
 # VPN-assigned ranges outside RFC 1918) gets broadcasts only.
@@ -76,6 +80,10 @@ class DiscoveredDevice:
     # "udp": answered the discovery protocol; "http": only recognised by the HTTP fingerprint
     # (firmware before v1.6.0), so MAC, chip ID, firmware, modem and OTA support are unknown.
     via: str = "udp"
+    # The board's own number: the SIM's (AT+CNUM) or one typed on its settings page.
+    # None = not reported (firmware up to v1.7.1, or found over HTTP); "" = none to show.
+    phone: str | None = None
+    phone_source: str | None = None  # "sim", "manual", "" or None (as for phone)
 
     @property
     def identity(self) -> str:
@@ -94,7 +102,7 @@ class DiscoveredDevice:
         result: dict[str, object] = asdict(self)
         if self.legacy:
             # Old firmware does not report these; null rather than a made-up value.
-            for key in ("mac", "chip_id", "firmware", "modem", "ota", "ap_mode"):
+            for key in ("mac", "chip_id", "firmware", "modem", "ota", "ap_mode", "phone", "phone_source"):
                 result[key] = None
         result["url"] = self.url
         return result
@@ -115,6 +123,20 @@ def _short_text(value: object, limit: int = 64) -> str:
     if not text or len(text) > limit or any(ord(char) < 32 for char in text):
         raise ValueError("invalid discovery text field")
     return text
+
+
+def _reported_phone(payload: dict) -> tuple[str | None, str | None]:
+    """(phone, source) from a discovery reply; (None, None) when the firmware does not report it.
+
+    A malformed number only drops the number, never the device.
+    """
+    if "phone" not in payload:
+        return None, None
+    phone = payload.get("phone")
+    if not isinstance(phone, str) or not PHONE_PATTERN.fullmatch(phone):
+        return "", ""
+    source = payload.get("phoneSource")
+    return phone, source if source in PHONE_SOURCES else ""
 
 
 def _ip_sort_key(value: str) -> tuple[int, ...]:
@@ -151,6 +173,7 @@ def parse_response(data: bytes, source_ip: str, expected_nonce: str) -> Discover
         raise ValueError("invalid device identity")
     if not isinstance(payload.get("ota"), bool) or not isinstance(payload.get("apMode"), bool):
         raise ValueError("invalid device capability flags")
+    phone, phone_source = _reported_phone(payload)
     return DiscoveredDevice(
         ip=str(reported),
         port=port,
@@ -160,6 +183,8 @@ def parse_response(data: bytes, source_ip: str, expected_nonce: str) -> Discover
         modem=_short_text(payload.get("modem")),
         ota=payload["ota"],
         ap_mode=payload["apMode"],
+        phone=phone,
+        phone_source=phone_source,
     )
 
 

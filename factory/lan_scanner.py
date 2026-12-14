@@ -37,6 +37,17 @@ APP_NAME = "SMS Forwarder 局域网发现工具"
 SCAN_TIMEOUT = 3.5
 
 
+def phone_label(device: DiscoveredDevice) -> str:
+    """Text for the phone-number column."""
+    if device.legacy:
+        return "未知"
+    if device.phone is None:
+        return "需升级固件"  # firmware up to v1.7.1 does not report it
+    if not device.phone:
+        return "热点模式不显示" if device.ap_mode else "未设置"
+    return device.phone + ("（手动）" if device.phone_source == "manual" else "")
+
+
 class ScannerApp:
     def __init__(self, root, sweep: bool = True) -> None:
         import tkinter as tk
@@ -54,8 +65,8 @@ class ScannerApp:
         self.cancel_event = threading.Event()
 
         root.title(APP_NAME)
-        root.geometry("1080x610")
-        root.minsize(820, 440)
+        root.geometry("1240x610")
+        root.minsize(960, 440)
         try:
             root.tk.call("tk", "scaling", max(1.0, root.winfo_fpixels("1i") / 96.0))
         except Exception:
@@ -77,7 +88,7 @@ class ScannerApp:
         )
         ttk.Label(
             frame,
-            text=intro + "不会读取手机号、ICCID、Wi-Fi 密码或通知密钥。",
+            text=intro + "会显示设备上报的本机号码；不会读取 ICCID、短信、Wi-Fi 密码或通知密钥。",
             style="Hint.TLabel",
         ).pack(anchor="w", pady=(3, 14))
 
@@ -92,10 +103,11 @@ class ScannerApp:
         self.status_var = tk.StringVar(value="准备扫描")
         ttk.Label(toolbar, textvariable=self.status_var, style="Hint.TLabel").pack(side="right")
 
-        columns = ("ip", "firmware", "modem", "ota", "mode", "mac", "chip")
+        columns = ("ip", "phone", "firmware", "modem", "ota", "mode", "mac", "chip")
         self.tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse", height=15)
         settings = (
             ("ip", "IP 地址", 135),
+            ("phone", "手机号", 170),
             ("firmware", "固件版本", 150),
             ("modem", "蜂窝模组", 105),
             ("ota", "在线 OTA", 90),
@@ -175,10 +187,11 @@ class ScannerApp:
         self.devices[device.identity] = device
         if device.legacy:
             # Recognised over HTTP only: firmware before v1.6.0 does not report these details.
-            values = (device.ip, "v1.6.0 之前（未知）", "未知", "未知", "未知", "—", "—")
+            values = (device.ip, phone_label(device), "v1.6.0 之前（未知）", "未知", "未知", "未知", "—", "—")
         else:
             values = (
                 device.ip,
+                phone_label(device),
                 device.firmware,
                 device.modem,
                 "支持" if device.ota else "不支持",

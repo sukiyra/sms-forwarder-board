@@ -80,6 +80,14 @@ jobs:
           -o /tmp/sim_policy_test
         /tmp/sim_policy_test
 
+    - name: Test stored SMS policy
+      run: |
+        g++ -std=c++17 -Wall -Wextra -pedantic \
+          -I ./code \
+          ./code/stored_sms_policy.cpp ./tests/stored_sms_policy_test.cpp \
+          -o /tmp/stored_sms_policy_test
+        /tmp/stored_sms_policy_test
+
     - name: Test OTA policy
       run: |
         g++ -std=c++17 -Wall -Wextra -pedantic \

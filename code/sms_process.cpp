@@ -6,6 +6,7 @@
 #include "esim_manager.h"
 #include "operator_manager.h"
 #include "sim_manager.h"
+#include "stored_sms_policy.h"
 
 // 初始化长短信缓存
 void initConcatBuffer() {
@@ -213,6 +214,13 @@ bool isAdmin(const char* sender) {
 }
 
 // 处理管理员命令
+// Set by an administrator RESET SMS. The restart waits until the SMS that carried
+// the command has been deleted from SIM storage (smsAdminRestartLoop), otherwise a
+// RESET read from the SIM at boot would be read again after every restart.
+static bool adminRestartPending = false;
+static unsigned long adminRestartRequestedAt = 0;
+constexpr unsigned long ADMIN_RESTART_MAX_WAIT_MS = 30000UL;
+
 void processAdminCommand(const char* sender, const char* text) {
   String cmd = String(text);
   cmd.trim();
@@ -257,13 +265,9 @@ void processAdminCommand(const char* sender, const char* text) {
     // 先发送邮件通知（因为重启后就发不了了）
     sendEmailNotification("重启命令已执行", "收到RESET命令，即将重启模组和ESP32...");
 
-    // 重启模组
-    resetModule();
-
-    // 重启ESP32
-    logCaptureLn(String("正在重启ESP32..."));
-    delay(1000);
-    ESP.restart();
+    // 重启放到主循环：命令短信若来自 SIM 存储，要先删除它，否则开机补读会再次执行 RESET
+    adminRestartPending = true;
+    adminRestartRequestedAt = millis();
   }
   else {
     logCaptureLn(String("未知命令: " + cmd));
@@ -327,6 +331,11 @@ constexpr size_t STORED_SMS_RESPONSE_CAPACITY = 1024;
 constexpr unsigned long STORED_SMS_COMMAND_TIMEOUT_MS = 10000UL;
 constexpr unsigned long STORED_SMS_ABORT_TIMEOUT_MS = 10000UL;
 constexpr unsigned long STORED_SMS_MAX_RETRY_MS = 60000UL;
+// A record whose +CMGR response or TPDU cannot be used is retried a few times
+// (an interleaved URC is transient), then left untouched on the SIM for the rest
+// of this boot instead of being re-read every 60 s forever.
+constexpr uint8_t STORED_SMS_MAX_PARSE_FAILURES = storedsms::MAX_PARSE_FAILURES;  // 5
+constexpr uint8_t STORED_SMS_MAX_EMPTY_READS = storedsms::MAX_EMPTY_READS;        // 3
 
 enum StoredSmsStage {
   STORED_SMS_IDLE,
@@ -350,6 +359,15 @@ struct StoredSmsEntry {
   uint8_t failures;
   unsigned long nextAttemptAt;
   bool fromBackfill;
+  // Not read again until the SIM is re-detected (card change, modem restart,
+  // eSIM switch: the queue is then rebuilt) or a new +CMTI for the same index
+  // re-arms it: not an incoming SMS, or unusable after STORED_SMS_MAX_PARSE_FAILURES
+  // reads. The record stays on the SIM.
+  bool parked;
+  uint8_t unusableReads;
+  // A +CMTI arrived for this index while it was queued or being read, so an
+  // "index empty" answer to that read must be retried rather than dropped.
+  bool rereadRequested;
 };
 
 StoredSmsEntry storedSmsQueue[STORED_SMS_QUEUE_CAPACITY] = {};
@@ -401,6 +419,8 @@ bool parseCmti(const String& line, String& memory, uint16_t& index) {
   return true;
 }
 
+void clearStoredSmsEntry(uint8_t slot);
+
 void enqueueStoredSms(const String& memory, uint16_t index, bool fromBackfill = false) {
   int freeSlot = -1;
   for (uint8_t i = 0; i < STORED_SMS_QUEUE_CAPACITY; ++i) {
@@ -408,10 +428,43 @@ void enqueueStoredSms(const String& memory, uint16_t index, bool fromBackfill = 
       if (storedSmsQueue[i].index == index &&
           memory.charAt(0) == storedSmsQueue[i].memory[0] &&
           memory.charAt(1) == storedSmsQueue[i].memory[1]) {
+        StoredSmsEntry& existing = storedSmsQueue[i];
+        if (!fromBackfill && !existing.parked) {
+          // +CMTI for an index the boot scan has queued or is reading right now:
+          // the read may race the modem storing it, so retry an empty answer.
+          existing.fromBackfill = false;
+          existing.rereadRequested = true;
+        }
+        if (existing.parked && !fromBackfill) {
+          // +CMTI reports a newly stored message, so the index no longer holds
+          // the record that was parked. Read it again from scratch.
+          existing.parked = false;
+          existing.processed = false;
+          existing.verifyBeforeDelete = false;
+          existing.failures = 0;
+          existing.unusableReads = 0;
+          existing.fromBackfill = false;
+          existing.rereadRequested = false;
+          existing.nextAttemptAt = millis();
+          logCaptureF("检测到模组已存短信：%s/%u，已重新加入读取队列\n",
+                      existing.memory, static_cast<unsigned>(existing.index));
+        }
         return;
       }
     } else if (freeSlot < 0) {
       freeSlot = i;
+    }
+  }
+  if (freeSlot < 0) {
+    // A parked entry is only bookkeeping; its record stays on the SIM. Reuse it
+    // rather than refusing a new +CMTI.
+    for (uint8_t i = 0; i < STORED_SMS_QUEUE_CAPACITY; ++i) {
+      if (storedSmsQueue[i].used && storedSmsQueue[i].parked &&
+          static_cast<int8_t>(i) != storedSmsActiveSlot) {
+        clearStoredSmsEntry(i);
+        freeSlot = i;
+        break;
+      }
     }
   }
   if (freeSlot < 0) {
@@ -432,6 +485,9 @@ void enqueueStoredSms(const String& memory, uint16_t index, bool fromBackfill = 
   entry.failures = 0;
   entry.nextAttemptAt = millis();
   entry.fromBackfill = fromBackfill;
+  entry.parked = false;
+  entry.unusableReads = 0;
+  entry.rereadRequested = false;
   if (!fromBackfill) {
     logCaptureF("检测到模组已存短信：%s/%u，已加入读取队列\n",
                 entry.memory, static_cast<unsigned>(entry.index));
@@ -493,13 +549,16 @@ String currentSmsArrivalTimestamp(const char* fallbackScts) {
   return fallbackScts ? String(fallbackScts) : String();
 }
 
-bool handleDecodedPdu() {
+// leadingAt: pdulib dropped the '@' this text starts with (see
+// storedsms::pdulibDropsLeadingAt); put it back.
+bool handleDecodedPdu(bool leadingAt = false) {
   int* concatInfo = pdu.getConcatInfo();
   int refNumber = concatInfo ? concatInfo[0] : 0;
   int partNumber = concatInfo ? concatInfo[1] : 0;
   int totalParts = concatInfo ? concatInfo[2] : 0;
+  const String text = leadingAt ? String("@") + pdu.getText() : String(pdu.getText());
   logCaptureF("短信PDU已解析：发送者=%s，字符数=%u，分段=%d/%d\n",
-              pdu.getSender(), static_cast<unsigned>(String(pdu.getText()).length()),
+              pdu.getSender(), static_cast<unsigned>(text.length()),
               partNumber, totalParts);
 
   if (totalParts > 1 && partNumber > 0) {
@@ -508,7 +567,7 @@ bool handleDecodedPdu() {
     if (partIndex >= 0 && partIndex < MAX_CONCAT_PARTS &&
         !concatBuffer[slot].parts[partIndex].valid) {
       concatBuffer[slot].parts[partIndex].valid = true;
-      concatBuffer[slot].parts[partIndex].text = String(pdu.getText());
+      concatBuffer[slot].parts[partIndex].text = text;
       concatBuffer[slot].receivedParts++;
       if (concatBuffer[slot].receivedParts == 1) {
         concatBuffer[slot].timestamp = currentSmsArrivalTimestamp(pdu.getTimeStamp());
@@ -531,7 +590,7 @@ bool handleDecodedPdu() {
     return true;
   } else {
     String receivedAt = currentSmsArrivalTimestamp(pdu.getTimeStamp());
-    return processSmsContent(pdu.getSender(), pdu.getText(), receivedAt.c_str());
+    return processSmsContent(pdu.getSender(), text.c_str(), receivedAt.c_str());
   }
 }
 
@@ -601,6 +660,9 @@ void clearStoredSmsEntry(uint8_t slot) {
   storedSmsQueue[slot].failures = 0;
   storedSmsQueue[slot].nextAttemptAt = 0;
   storedSmsQueue[slot].fromBackfill = false;
+  storedSmsQueue[slot].parked = false;
+  storedSmsQueue[slot].unusableReads = 0;
+  storedSmsQueue[slot].rereadRequested = false;
 }
 
 unsigned long storedSmsRetryDelay(uint8_t failures) {
@@ -672,6 +734,14 @@ void sendStoredSmsCommand(const String& command, StoredSmsStage stage) {
   Serial1.println(command);
 }
 
+// Records the boot scan reads again after a restart (SIM storage, 1..50). Only
+// these may be left unread while an administrator RESET is pending; anything
+// else would never be read again once the RAM queue is gone.
+bool storedSmsBootScanCovers(const StoredSmsEntry& entry) {
+  return entry.memory[0] == 'S' && entry.memory[1] == 'M' && entry.index >= 1 &&
+         entry.index <= SMS_BOOT_SCAN_LAST_INDEX;
+}
+
 int8_t nextStoredSmsSlot() {
   unsigned long now = millis();
   // Unprocessed messages take priority over deletion retries, so one stubborn
@@ -680,38 +750,17 @@ int8_t nextStoredSmsSlot() {
     for (uint8_t offset = 0; offset < STORED_SMS_QUEUE_CAPACITY; ++offset) {
       uint8_t slot = (storedSmsCursor + offset) % STORED_SMS_QUEUE_CAPACITY;
       StoredSmsEntry& entry = storedSmsQueue[slot];
-      if (!entry.used || !deadlineReached(now, entry.nextAttemptAt)) continue;
+      if (!entry.used || entry.parked || !deadlineReached(now, entry.nextAttemptAt)) continue;
       if ((pass == 0 && entry.processed) || (pass == 1 && !entry.processed)) continue;
+      // A pending administrator RESET only waits for deletions: reading a new
+      // record now (e.g. one part of a long SMS, kept only in RAM until the
+      // rest arrives) and then restarting would lose it. It stays on the SIM.
+      if (adminRestartPending && !entry.processed && storedSmsBootScanCovers(entry)) continue;
       storedSmsCursor = (slot + 1) % STORED_SMS_QUEUE_CAPACITY;
       return static_cast<int8_t>(slot);
     }
   }
   return -1;
-}
-
-bool extractCmgrPdu(String& pduLine) {
-  String response(storedSmsResponse);
-  bool foundHeader = false;
-  int start = 0;
-  while (start <= response.length()) {
-    int end = response.indexOf('\n', start);
-    if (end < 0) end = response.length();
-    String line = response.substring(start, end);
-    line.trim();
-    if (!foundHeader) {
-      if (line.startsWith("+CMGR:")) foundHeader = true;
-    } else if (line.length()) {
-      // The PDU is the first non-empty line after +CMGR. Refuse to scan past
-      // another URC, because doing so could decode an interleaved +CMT payload
-      // as the stored message.
-      if ((line.length() & 1U) != 0 || !isHexString(line)) return false;
-      pduLine = line;
-      return true;
-    }
-    if (end >= response.length()) break;
-    start = end + 1;
-  }
-  return false;
 }
 
 uint32_t storedPduFingerprint(const String& value) {
@@ -749,51 +798,45 @@ void startStoredSmsAttempt(int8_t slot) {
   sendStoredSmsCommand(command, STORED_SMS_CPMS);
 }
 
-void finishStoredSmsRead() {
-  int8_t slot = storedSmsActiveSlot;
-  if (slot < 0 || slot >= STORED_SMS_QUEUE_CAPACITY ||
-      !storedSmsQueue[slot].used) {
-    releaseStoredSmsWire();
-    return;
-  }
-
-  String pduLine;
-  if (!extractCmgrPdu(pduLine)) {
-    scheduleStoredSmsRetry("解析");
-    return;
-  }
-
-  StoredSmsEntry& current = storedSmsQueue[slot];
-  uint16_t pduLength = static_cast<uint16_t>(pduLine.length());
-  uint32_t fingerprint = storedPduFingerprint(pduLine);
-  if (current.processed && current.verifyBeforeDelete &&
-      current.pduLength == pduLength && current.pduFingerprint == fingerprint) {
-    current.verifyBeforeDelete = false;
-    current.failures = 0;
-    String command = "AT+CMGD=";
-    command += String(current.index);
-    sendStoredSmsCommand(command, STORED_SMS_CMGD);
-    return;
-  }
-  if (current.processed && current.verifyBeforeDelete) {
-    // The previous CMGD succeeded but its response was lost, and the modem has
-    // since reused this index for a different SMS. Process the new PDU normally.
-    current.processed = false;
-    current.verifyBeforeDelete = false;
-  }
-  if (!pdu.decodePDU(pduLine.c_str())) {
-    scheduleStoredSmsRetry("解析");
-    return;
-  }
-
-  char memory0 = storedSmsQueue[slot].memory[0];
-  char memory1 = storedSmsQueue[slot].memory[1];
-  uint16_t index = storedSmsQueue[slot].index;
-  // CMGR has completed, so release the AT lock before normal SMS processing.
-  // This preserves administrator SMS commands that may themselves send SMS.
+void parkStoredSms(int8_t slot) {
+  storedSmsQueue[slot].parked = true;
+  storedSmsQueue[slot].failures = 0;
   releaseStoredSmsWire();
-  bool handled = handleDecodedPdu();
+}
 
+// Called for every unusable +CMGR response. Returns true when the entry has been
+// parked (or dropped) so the caller must not schedule another read.
+bool storedSmsGiveUpAfterUnusableRead(int8_t slot, const storedsms::CmgrView& cmgr,
+                                      bool empty) {
+  StoredSmsEntry& entry = storedSmsQueue[slot];
+  if (entry.unusableReads < 255) ++entry.unusableReads;
+  if (empty) {
+    // A range scan probes empty indexes on purpose; a +CMTI index that still
+    // reads empty after a few tries is not going to change either.
+    if (!entry.fromBackfill && entry.unusableReads < STORED_SMS_MAX_EMPTY_READS) return false;
+    char memory[3] = {entry.memory[0], entry.memory[1], '\0'};
+    uint16_t index = entry.index;
+    bool announced = !entry.fromBackfill;
+    clearStoredSmsEntry(slot);
+    releaseStoredSmsWire();
+    if (announced) {
+      logCaptureF("模组短信槽位为空，已移出读取队列：%s/%u\n", memory,
+                  static_cast<unsigned>(index));
+    }
+    return true;
+  }
+  if (entry.unusableReads < STORED_SMS_MAX_PARSE_FAILURES) return false;
+  logCaptureF("⚠️ 已存短信连续%u次无法解析（%s/%u）：%s，CMGR状态=%d，PDU长度=%u；"
+              "暂停读取（SIM 重新识别或该位置再次收到新短信时重试），原短信保留在SIM卡\n",
+              static_cast<unsigned>(entry.unusableReads), entry.memory,
+              static_cast<unsigned>(entry.index), storedsms::shapeName(cmgr.shape),
+              cmgr.stat, static_cast<unsigned>(cmgr.pduHexLength));
+  parkStoredSms(slot);
+  return true;
+}
+
+void markStoredSmsHandled(int8_t slot, char memory0, char memory1, uint16_t index,
+                          bool handled, uint16_t pduLength, uint32_t fingerprint) {
   StoredSmsEntry& entry = storedSmsQueue[slot];
   if (!entry.used || entry.memory[0] != memory0 || entry.memory[1] != memory1 ||
       entry.index != index) {
@@ -809,7 +852,139 @@ void finishStoredSmsRead() {
   entry.pduLength = pduLength;
   entry.pduFingerprint = fingerprint;
   entry.failures = 0;
+  entry.unusableReads = 0;
   entry.nextAttemptAt = millis();
+}
+
+// An incoming SMS-DELIVER that pdulib cannot turn into text. Persist and push
+// the raw PDU so nothing is lost; the SIM copy is deleted only after that
+// succeeded, exactly like a decoded message.
+void forwardRawStoredSms(int8_t slot, const String& pduLine, int cmgrStat,
+                         const storedsms::TpduView& tpdu) {
+  StoredSmsEntry& entry = storedSmsQueue[slot];
+  const char memory0 = entry.memory[0];
+  const char memory1 = entry.memory[1];
+  const uint16_t index = entry.index;
+  const uint16_t pduLength = static_cast<uint16_t>(pduLine.length());
+  const uint32_t fingerprint = storedPduFingerprint(pduLine);
+
+  char sender[33];
+  if (!storedsms::originatingAddress(pduLine.c_str(), pduLine.length(), tpdu, sender,
+                                     sizeof(sender))) {
+    strlcpy(sender, "未知发送方", sizeof(sender));
+  }
+  char scts[15];
+  storedsms::serviceCentreTimestamp(pduLine.c_str(), pduLine.length(), tpdu, scts, sizeof(scts));
+  char body[640];
+  storedsms::rawNotice(pduLine.c_str(), pduLine.length(), tpdu, body, sizeof(body));
+  logCaptureF("⚠️ 已存短信无法解码为文字（%s/%u）：CMGR状态=%d，DCS=0x%02X，PID=0x%02X，"
+              "UDHI=%u，TPDU=%u字节；按原始PDU保存并转发\n",
+              entry.memory, static_cast<unsigned>(index), cmgrStat,
+              static_cast<unsigned>(tpdu.dcs), static_cast<unsigned>(tpdu.pid),
+              tpdu.udhi ? 1U : 0U, static_cast<unsigned>(tpdu.tpduOctets));
+
+  releaseStoredSmsWire();
+  String receivedAt = currentSmsArrivalTimestamp(scts[0] ? scts : nullptr);
+  bool handled = processSmsContent(sender, body, receivedAt.c_str());
+  markStoredSmsHandled(slot, memory0, memory1, index, handled, pduLength, fingerprint);
+}
+
+void finishStoredSmsRead() {
+  int8_t slot = storedSmsActiveSlot;
+  if (slot < 0 || slot >= STORED_SMS_QUEUE_CAPACITY ||
+      !storedSmsQueue[slot].used) {
+    releaseStoredSmsWire();
+    return;
+  }
+
+  StoredSmsEntry& current = storedSmsQueue[slot];
+  current.rereadRequested = false;  // this read completed with a final OK
+  const storedsms::CmgrView cmgr =
+      storedsms::parseCmgrResponse(storedSmsResponse, storedSmsResponseLength);
+  const bool hasPdu = cmgr.shape == storedsms::CmgrShape::Pdu;
+  const String pduLine = hasPdu ? String(cmgr.pdu, cmgr.pduHexLength) : String();
+  const storedsms::TpduView tpdu = storedsms::inspectPdu(pduLine.c_str(), pduLine.length());
+  const storedsms::Action action = storedsms::classify(cmgr, tpdu);
+  const uint16_t pduLength = static_cast<uint16_t>(pduLine.length());
+  const uint32_t fingerprint = storedPduFingerprint(pduLine);
+
+  if (current.processed && current.verifyBeforeDelete) {
+    if (action == storedsms::Action::DropEmpty) {
+      // The earlier CMGD succeeded; only its terminal response was lost.
+      char memory[3] = {current.memory[0], current.memory[1], '\0'};
+      uint16_t index = current.index;
+      clearStoredSmsEntry(slot);
+      releaseStoredSmsWire();
+      logCaptureF("模组已存短信已处理并删除：%s/%u\n", memory, static_cast<unsigned>(index));
+      return;
+    }
+    if (hasPdu && current.pduLength == pduLength && current.pduFingerprint == fingerprint) {
+      current.verifyBeforeDelete = false;
+      current.failures = 0;
+      String command = "AT+CMGD=";
+      command += String(current.index);
+      sendStoredSmsCommand(command, STORED_SMS_CMGD);
+      return;
+    }
+    if (!hasPdu) {
+      if (!storedSmsGiveUpAfterUnusableRead(slot, cmgr, false)) scheduleStoredSmsRetry("核对");
+      return;
+    }
+    // The previous CMGD succeeded but its response was lost, and the modem has
+    // since reused this index for a different SMS. Process the new PDU normally.
+    current.processed = false;
+    current.verifyBeforeDelete = false;
+  }
+
+  if (adminRestartPending && storedSmsBootScanCovers(current)) {
+    // A read that was already in flight (or a verify read that found a reused
+    // index) returned a new record while a RESET waits: leave it on the SIM for
+    // the boot scan instead of consuming it right before the restart.
+    releaseStoredSmsWire();
+    return;
+  }
+
+  switch (action) {
+    case storedsms::Action::DropEmpty:
+      if (!storedSmsGiveUpAfterUnusableRead(slot, cmgr, true)) scheduleStoredSmsRetry("读取");
+      return;
+    case storedsms::Action::RetryMalformed:
+      if (!storedSmsGiveUpAfterUnusableRead(slot, cmgr, false)) scheduleStoredSmsRetry("解析");
+      return;
+    case storedsms::Action::SkipNotIncoming:
+      logCaptureF("已存短信不是收到的短信，已跳过（%s/%u）：CMGR状态=%d（%s），类型=%s，"
+                  "PID=0x%02X，TPDU=%u字节；不转发、不删除\n",
+                  current.memory, static_cast<unsigned>(current.index), cmgr.stat,
+                  storedsms::statName(cmgr.stat), storedsms::kindName(tpdu.kind),
+                  static_cast<unsigned>(tpdu.pid), static_cast<unsigned>(tpdu.tpduOctets));
+      parkStoredSms(slot);
+      return;
+    case storedsms::Action::ForwardRaw:
+      forwardRawStoredSms(slot, pduLine, cmgr.stat, tpdu);
+      return;
+    case storedsms::Action::Decode:
+      break;
+  }
+
+  // pdulib derives the alphabet from DCS bits 3..2 only and miscounts GSM 7-bit
+  // text behind a 16-bit concatenation header; give it a corrected copy.
+  String decodeLine = pduLine;
+  storedsms::prepareForPdulib(tpdu, decodeLine.begin(), decodeLine.length());
+  if (!pdu.decodePDU(decodeLine.c_str())) {
+    // pdulibSafe() mirrors every false path of decodePDU(), so this should not
+    // happen; never drop the message if it does.
+    forwardRawStoredSms(slot, pduLine, cmgr.stat, tpdu);
+    return;
+  }
+
+  char memory0 = current.memory[0];
+  char memory1 = current.memory[1];
+  uint16_t index = current.index;
+  // CMGR has completed, so release the AT lock before normal SMS processing.
+  // This preserves administrator SMS commands that may themselves send SMS.
+  releaseStoredSmsWire();
+  bool handled = handleDecodedPdu(storedsms::pdulibDropsLeadingAt(tpdu));
+  markStoredSmsHandled(slot, memory0, memory1, index, handled, pduLength, fingerprint);
 }
 
 void handleStoredSmsTerminal() {
@@ -885,6 +1060,13 @@ void drainStoredSmsWire() {
     if (storedSmsStage == STORED_SMS_CMGR && storedSmsActiveSlot >= 0 &&
         storedSmsActiveSlot < STORED_SMS_QUEUE_CAPACITY) {
       StoredSmsEntry& entry = storedSmsQueue[storedSmsActiveSlot];
+      if (entry.used && entry.rereadRequested && !entry.processed) {
+        // A +CMTI for this index arrived while it was being read: the error is
+        // from before the modem stored the new message, so read it again.
+        entry.rereadRequested = false;
+        scheduleStoredSmsRetry("读取");
+        return;
+      }
       if (entry.used && entry.fromBackfill && !entry.processed) {
         // A range scan intentionally probes empty SIM indexes. Any failed read
         // is skipped and will be checked again after the next boot/PLMN restore.
@@ -914,6 +1096,43 @@ void drainStoredSmsWire() {
   }
 }
 
+// +CMT payload. Same policy as stored records: decode what pdulib handles
+// correctly, otherwise persist and push the raw PDU instead of dropping it.
+void decodeDirectPdu(const String& line) {
+  const storedsms::TpduView tpdu = storedsms::inspectPdu(line.c_str(), line.length());
+  if (tpdu.kind != storedsms::TpduKind::Deliver) {
+    logCaptureF("⚠️ 短信PDU无法解析：类型=%s，长度=%u\n", storedsms::kindName(tpdu.kind),
+                static_cast<unsigned>(line.length()));
+    return;
+  }
+  if (tpdu.pid == 0x40) {
+    logCaptureLn(String("收到 Type 0 静默短信，按 3GPP 规范不转发"));
+    return;
+  }
+  if (storedsms::pdulibSafe(tpdu)) {
+    String decodeLine = line;
+    storedsms::prepareForPdulib(tpdu, decodeLine.begin(), decodeLine.length());
+    if (pdu.decodePDU(decodeLine.c_str())) {
+      handleDecodedPdu(storedsms::pdulibDropsLeadingAt(tpdu));
+      return;
+    }
+  }
+  char sender[33];
+  if (!storedsms::originatingAddress(line.c_str(), line.length(), tpdu, sender, sizeof(sender))) {
+    strlcpy(sender, "未知发送方", sizeof(sender));
+  }
+  char scts[15];
+  storedsms::serviceCentreTimestamp(line.c_str(), line.length(), tpdu, scts, sizeof(scts));
+  char body[640];
+  storedsms::rawNotice(line.c_str(), line.length(), tpdu, body, sizeof(body));
+  logCaptureF("⚠️ 短信无法解码为文字：DCS=0x%02X，PID=0x%02X，UDHI=%u，TPDU=%u字节；"
+              "按原始PDU保存并转发\n",
+              static_cast<unsigned>(tpdu.dcs), static_cast<unsigned>(tpdu.pid),
+              tpdu.udhi ? 1U : 0U, static_cast<unsigned>(tpdu.tpduOctets));
+  String receivedAt = currentSmsArrivalTimestamp(scts[0] ? scts : nullptr);
+  processSmsContent(sender, body, receivedAt.c_str());
+}
+
 void processSerial1Line(String line, bool debugLog) {
   line.trim();
   if (!line.length()) return;
@@ -921,6 +1140,11 @@ void processSerial1Line(String line, bool debugLog) {
   if (debugLog && !line.startsWith("+CMT:")) {
     if (line.startsWith("+ICCID:")) {
       logCaptureLn(String("Modem> +ICCID: [已脱敏]"));
+    } else if (line.length() >= 16 && isHexString(line)) {
+      // A PDU line carries the sender and the message text (often a
+      // verification code). The log is shared for troubleshooting; keep it out.
+      // Not tied to smsRxState: the wait may already have timed out.
+      logCaptureLn(String("Modem> [短信PDU已脱敏，") + String(line.length()) + "个字符]");
     } else {
       logCaptureLn(String("Modem> " + line));
     }
@@ -959,11 +1183,7 @@ void processSerial1Line(String line, bool debugLog) {
       storedSmsPduLinePending = false;
       return;
     }
-    if (!pdu.decodePDU(line.c_str())) {
-      logCaptureLn(String("⚠️ 短信PDU解析失败"));
-    } else {
-      handleDecodedPdu();
-    }
+    decodeDirectPdu(line);
     directCmtAfterCmgrHeader = false;
   } else if (line.startsWith("+CMT:")) {
     // A second header means the first PDU was lost; keep waiting for the newest.
@@ -1010,7 +1230,14 @@ void checkSerial1URC() {
 
 void checkSmsReceiveTimeout() {
   if (smsRxState != SMS_RX_WAIT_PDU || !smsRxStartedAt) return;
-  if (millis() - smsRxStartedAt < SMS_PDU_WAIT_TIMEOUT_MS) return;
+  const unsigned long waited = millis() - smsRxStartedAt;
+  if (waited < SMS_PDU_WAIT_TIMEOUT_MS) return;
+  // After a slow synchronous task (an HTTP push can take seconds) the PDU line
+  // may still be in the UART buffer or half read: read it before giving up.
+  if ((serial1LineBuffer.length() || Serial1.available()) &&
+      waited < 3 * SMS_PDU_WAIT_TIMEOUT_MS) {
+    return;
+  }
   smsRxState = SMS_RX_IDLE;
   smsRxStartedAt = 0;
   logCaptureLn(String("⚠️ 短信PDU等待超时，接收状态已复位"));
@@ -1027,7 +1254,7 @@ void smsStoredMessageLoop() {
     return;
   }
   int8_t slot = nextStoredSmsSlot();
-  if (slot < 0 && storedSmsBackfillActive) {
+  if (slot < 0 && storedSmsBackfillActive && !adminRestartPending) {
     if (storedSmsBackfillNextIndex <= storedSmsBackfillLastIndex) {
       enqueueStoredSms(String(storedSmsBackfillMemory), storedSmsBackfillNextIndex++, true);
       slot = nextStoredSmsSlot();
@@ -1078,4 +1305,20 @@ void smsResetForSimChange() {
   smsRxStartedAt = 0;
   serial1LineBuffer = "";
   initConcatBuffer();
+}
+
+void smsAdminRestartLoop() {
+  if (!adminRestartPending) return;
+  // Wait until every SMS that was handled from SIM storage (the RESET command
+  // itself included) has been deleted there; give up waiting after 30 s.
+  bool awaitingDelete = smsStoredMessageIsBusy();
+  for (uint8_t i = 0; !awaitingDelete && i < STORED_SMS_QUEUE_CAPACITY; ++i) {
+    awaitingDelete = storedSmsQueue[i].used && storedSmsQueue[i].processed;
+  }
+  if (awaitingDelete && millis() - adminRestartRequestedAt < ADMIN_RESTART_MAX_WAIT_MS) return;
+  adminRestartPending = false;
+  resetModule();
+  logCaptureLn(String("正在重启ESP32..."));
+  delay(1000);
+  ESP.restart();
 }

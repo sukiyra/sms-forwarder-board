@@ -15,6 +15,9 @@ struct DeliveryResult {
 
 struct NotificationContext {
   std::string receiver;
+  // Where `receiver` came from: "sim" (the card's own number, AT+CNUM), "manual"
+  // (typed on the settings page) or "" (unknown; treated like "sim").
+  std::string receiverSource;
   std::string profile;
   std::string simType;
   std::string carrier;
@@ -45,6 +48,9 @@ std::string displayTimestampChina(const std::string& timestamp);
 // Labels shared by the built-in heading and the {sim_info}/{carrier_info}/
 // {device_info} placeholders, so a template can reproduce the built-in lines.
 std::string simInfoLabel(const NotificationContext& context);
+// Note after the receiving number ("（卡内号码，未验证）" / "（手动填写）"); empty
+// without a number. Shared by the built-in heading and {receiver_note}.
+std::string receiverNote(const NotificationContext& context);
 std::string carrierInfoLabel(const NotificationContext& context);
 std::string deviceInfoLabel(const NotificationContext& context);
 std::string notificationHeading(const std::string& sender,

@@ -68,7 +68,7 @@
         smsDelivery: 'cmt', operator: '中国移动', busy: false, plmn: '46000', act: 7, actName: '4G · LTE',
         registration: '已注册', rsrp: rsrp, rsrq: -9.5,
         signal: { known: true, metric: 'RSRP', dbm: rsrp, raw: 53, rsrq: -9.5, updatedAt: Date.now(), ageMs: 1200 } },
-      sim: { state: 'ready', known: true, present: true, ready: true, smsReady: true, phoneNumber: '+86 138 0013 8000',
+      sim: { state: 'ready', known: true, present: true, ready: true, smsReady: true, phoneNumber: '+86 138 0013 8000', phoneSource: 'sim',
         homePlmn: '46000', registrationCode: 1, roaming: false, iccidTail: '204417', mode: 'physical',
         esimSupported: false, message: '', generation: 3, changedAt: 1200, profile: '', name: '', profileName: '' },
       sms: { ready: true, available: true, carrierSupport: 'supported', message: '', stored: messages.length,
@@ -91,14 +91,14 @@
     var vars = { event: '收到新短信', sender: '+8613800138000', message: '这是一条通知样例。实际通知会显示收到的短信原文。',
       timestamp: now.toISOString().slice(0, 19) + 'Z',
       display_time: new Date(now.getTime() + 8 * 3600e3).toISOString().slice(0, 19).replace('T', ' ') + '（北京时间）',
-      receiver: '+86 138 0013 8000', profile: '', sim_type: '实体 SIM', carrier: '中国移动', plmn: '46000',
+      receiver: '+86 138 0013 8000', receiver_note: '（卡内号码，未验证）', profile: '', sim_type: '实体 SIM', carrier: '中国移动', plmn: '46000',
       iccid_tail: '204417', device: 'SMS FWD', device_id: 'A1B2C3D4E5F6', model: 'ML307R', receive_status: '' };
     vars.sim_info = joined([vars.profile, vars.sim_type], ' · ');
     vars.carrier_info = joined([vars.carrier, vars.plmn && '[' + vars.plmn + ']'], ' ');
     vars.device_info = joined([vars.device, vars.model, vars.device_id], ' · ');
     // Same layout as pushprotocol::notificationDefaultText.
     var builtin = '短信转发 · ' + vars.event + '\n发送者：' + vars.sender + '\n接收号码：' +
-      (vars.receiver ? vars.receiver + '（卡内号码，未验证）' : 'SIM 未提供') + '\n' +
+      (vars.receiver ? vars.receiver + vars.receiver_note : 'SIM 未提供') + '\n' +
       (vars.sim_info ? '接收卡：' + vars.sim_info + '\n' : '') + (vars.carrier_info ? '运营商：' + vars.carrier_info + '\n' : '') +
       (vars.iccid_tail ? 'ICCID：尾号 ' + vars.iccid_tail + '\n' : '') + (vars.device_info ? '设备：' + vars.device_info + '\n' : '') +
       '时间：' + vars.display_time + '\n\n内容：\n' + vars.message;
@@ -137,7 +137,7 @@
     while (tasks.length < 10) tasks.push({ type: 0, name: '任务' + (tasks.length + 1), mode: 0, intervalSeconds: 0, hour: 1, minute: 30, weekday: 1, dayOfMonth: 1, param: '', httpMethod: 0, headers: '', body: '' });
     var w = wifiStatus();
     return {
-      ok: true, webUser: 'admin', mustChangePassword: false, adminPhone: '13800138000', numberBlackList: '10690000\n95555',
+      ok: true, webUser: 'admin', mustChangePassword: false, adminPhone: '13800138000', manualPhone: '', numberBlackList: '10690000\n95555',
       smtp: { server: 'smtp.qq.com', port: 465, user: 'device@example.com', recipient: 'me@example.com', password: '', passwordSet: true },
       push: push, wifi: { nets: nets, apMode: w.apMode, retry: w.retry },
       brand: { title: 'SMS FWD', sub: '愿你天黑有灯,下雨有伞' }, notifyTemplate: notifyTemplate, tasks: tasks, pollSeconds: 3, apiToken: ''

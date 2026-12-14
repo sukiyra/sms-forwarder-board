@@ -1627,10 +1627,12 @@ void handleModem() {
     server.send(429, "application/json", "{\"success\":false,\"message\":\"模组正忙，请稍后重试\"}");
     return;
   }
-  busy = true;
 
   String action = server.arg("action");
+  // Reject before taking the flag: returning with busy set would block every later
+  // modem action (including the hard-reset recovery) until the next reboot.
   if ((action == "restart" || action == "hardreset") && !requirePostMethod()) return;
+  busy = true;
   String json = "{";
   bool success = false;
   String message = "";

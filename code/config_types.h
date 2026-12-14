@@ -76,6 +76,8 @@ struct Config {
   String smtpPass;
   String smtpSendTo;
   String adminPhone;
+  String manualPhone;       // 本机号码:SIM 卡未存储号码(AT+CNUM 为空)时手动填写,空=未填
+  String manualPhoneIccid;  // 填写时所插卡的 ICCID 尾号;空=填写时读不到 ICCID,对任何卡有效
   PushChannel pushChannels[MAX_PUSH_CHANNELS];  // 多推送通道
   String webUser;      // Web管理账号
   String webPass;      // Web管理密码
